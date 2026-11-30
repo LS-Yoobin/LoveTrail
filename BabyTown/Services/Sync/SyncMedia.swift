@@ -161,15 +161,22 @@ enum SyncMediaTransfer {
     /// Downloads media, preferring the signed URL the DTO already carries and falling
     /// back to asking the API to sign the permanent path.
     static func download(signedURL: String?, path: String?) async -> Data? {
+        let scope = DataPersistenceManager.shared.activeScopeId
+        // A download that finishes after an account change belongs to the previous
+        // account's couple and must not be stored in the new one's files (BAB-128).
+        func current(_ data: Data?) -> Data? {
+            DataPersistenceManager.shared.activeScopeId == scope ? data : nil
+        }
         if let signedURL, let url = URL(string: signedURL),
            let data = try? await fetch(url) {
-            return data
+            return current(data)
         }
         guard let path,
-              let url = try? await CovelaAPIClient.shared.signedMediaURL(forPath: path) else {
+              let url = try? await CovelaAPIClient.shared.signedMediaURL(forPath: path),
+              DataPersistenceManager.shared.activeScopeId == scope else {
             return nil
         }
-        return try? await fetch(url)
+        return current(try? await fetch(url))
     }
 
     private static func fetch(_ url: URL) async throws -> Data {

@@ -45,7 +45,7 @@ final class CoupleSyncEngine: ObservableObject {
     static let shared = CoupleSyncEngine()
 
     enum Trigger: String {
-        case launch, foreground, localChange, retry, silentPush, pullToRefresh, accountChange, backgroundRefresh, manual, paired
+        case launch, foreground, localChange, retry, silentPush, pullToRefresh, accountChange, backgroundRefresh, manual, paired, networkRestored
     }
 
     enum Status: Equatable {
@@ -82,15 +82,35 @@ final class CoupleSyncEngine: ObservableObject {
     private var debouncedSyncs: [UUID: Task<Void, Never>] = [:]
     /// After a failed run, `localChange` triggers wait until the scheduled retry instead
     /// of starting a new run every 1.5s (BAB-147 409 loop). Other triggers ignore it.
+    /// A fresh edit still gets one attempt per `editAttemptWindow` (PR #1 r4712296247).
     private var autoSyncNotBefore: Date?
+    /// During a backoff, at most one edit-triggered attempt per this many seconds;
+    /// bursts of edits inside the window wait for the scheduled retry.
+    static var editAttemptWindow: TimeInterval = 30
+    private var lastEditTriggeredAttempt: Date?
+    /// Delay of the retry that is currently scheduled; `nil` when none is.
+    private(set) var scheduledRetryDelay: TimeInterval?
     /// Consecutive 409s per `resource/recordId` without a successful write in between.
     private var conflictStreaks: [String: Int] = [:]
     /// A write that keeps getting 409 after refetching is not retried in a tight loop:
     /// the run stops and normal backoff applies.
     static let maxConsecutiveConflicts = 3
     private var retryTask: Task<Void, Never>?
-    private var consecutiveFailures = 0
+    /// Counted separately: an offline streak (subway) says nothing about the server.
+    private var consecutiveServerFailures = 0
+    private var consecutiveOfflineFailures = 0
+    private var lastNetworkRestoredSync: Date?
+    /// Least time between two syncs started by coming back to the app, so switching
+    /// between apps doesn't start a full sync every time.
+    static var foregroundMinimumGap: TimeInterval = 10
+    private var lastForegroundSync: Date?
     private var accountObserver: NSObjectProtocol?
+    /// Bumped on every account change. A run only keeps working while the epoch it
+    /// started with is still current (BAB-128): a response that arrives after the user
+    /// switched accounts belongs to the previous couple and is discarded unread.
+    private var accountEpoch = 0
+    private var runEpoch = 0
+    private var isRunCurrent: Bool { runEpoch == accountEpoch }
 
     private let api: CovelaAPIClient
     private let pageLimit = 100
@@ -180,26 +200,43 @@ final class CoupleSyncEngine: ObservableObject {
             return false
         }
         if trigger == .localChange, let notBefore = autoSyncNotBefore, Date() < notBefore {
-            // The last run failed and a retry is scheduled; the change is picked up then.
-            CoupleSyncLog.event("sync deferred trigger=localChange: waiting for scheduled retry")
-            return false
+            if let last = lastEditTriggeredAttempt,
+               Date().timeIntervalSince(last) < Self.editAttemptWindow {
+                // A retry is scheduled and an edit already got its attempt in this window.
+                CoupleSyncLog.event("sync deferred trigger=localChange: waiting for scheduled retry")
+                return false
+            }
+            CoupleSyncLog.event("sync during backoff trigger=localChange: one edit attempt")
         }
+        if trigger == .localChange { lastEditTriggeredAttempt = Date() }
 
         isRunning = true
         status = .syncing
         loadStateIfNeeded()
+        runEpoch = accountEpoch
         defer { isRunning = false }
 
         var succeeded = false
         repeat {
             rerunRequested = false
             succeeded = await runCycle()
-        } while rerunRequested && succeeded
+        } while rerunRequested && succeeded && isRunCurrent
+
+        guard isRunCurrent else {
+            // The account changed while this run was waiting on the network. Nothing it
+            // received was applied; the sync the account change asked for (swallowed
+            // because this run was still marked running) starts now for the new account.
+            CoupleSyncLog.event("sync superseded by account change trigger=\(trigger.rawValue)")
+            Task { [weak self] in await self?.sync(trigger: .accountChange) }
+            return false
+        }
 
         CoupleSyncLog.event("sync end trigger=\(trigger.rawValue) ok=\(succeeded) status=\(Self.describe(status))")
         if succeeded {
-            consecutiveFailures = 0
+            consecutiveServerFailures = 0
+            consecutiveOfflineFailures = 0
             autoSyncNotBefore = nil
+            cancelScheduledRetry()
             lastSyncedAt = Date()
             status = .idle
         } else if status == .notPaired {
@@ -240,12 +277,15 @@ final class CoupleSyncEngine: ObservableObject {
     }
 
     private func handleAccountChange() {
+        accountEpoch &+= 1
         debounceTask?.cancel()
         // A run for the previous account must not continue with the new one's data.
         debouncedSyncs.values.forEach { $0.cancel() }
         debouncedSyncs.removeAll()
-        retryTask?.cancel()
-        consecutiveFailures = 0
+        cancelScheduledRetry()
+        consecutiveServerFailures = 0
+        consecutiveOfflineFailures = 0
+        lastEditTriggeredAttempt = nil
         autoSyncNotBefore = nil
         conflictStreaks.removeAll()
         stateScopeId = nil
@@ -288,6 +328,7 @@ final class CoupleSyncEngine: ObservableObject {
                 return false
             }
         }
+        guard isRunCurrent else { return false }
 
         detectLocalChanges()
 
@@ -318,6 +359,7 @@ final class CoupleSyncEngine: ObservableObject {
         notifyApplied(changedResources)
 
         for task in tasks {
+            guard isRunCurrent else { return false }
             switch await task.perform(token: token) {
             case .ok: continue
             case .changed: notifyApplied([task.key])
@@ -330,6 +372,7 @@ final class CoupleSyncEngine: ObservableObject {
             }
         }
 
+        guard isRunCurrent else { return false }
         var downloadedResources = Set<String>()
         for handler in mediaHandlers where await handler.downloadPendingMedia() {
             if let key = (handler as? CoupleSyncCollection)?.key ?? (handler as? CoupleSyncDocument)?.key {
@@ -337,6 +380,7 @@ final class CoupleSyncEngine: ObservableObject {
             }
         }
         notifyApplied(downloadedResources)
+        guard isRunCurrent else { return false }
 
         // A document adopted from the server on first sync, or a pulled change that a
         // resource normalised locally, can leave new local differences; push them now.
@@ -438,7 +482,7 @@ final class CoupleSyncEngine: ObservableObject {
 
         let response: CovelaAPIClient.RawResponse
         do {
-            response = try await api.send(method: method, path: path, body: body, token: token)
+            response = try await request(method: method, path: path, body: body, token: token)
         } catch {
             CoupleSyncLog.event("push \(entry.resource) \(method) offline")
             return .stop(.offline)
@@ -500,7 +544,7 @@ final class CoupleSyncEngine: ObservableObject {
         let path = entry.operation == .write ? basePath : "\(basePath)/\(entry.recordId)"
         let response: CovelaAPIClient.RawResponse
         do {
-            response = try await api.send(method: "GET", path: path, token: token)
+            response = try await request(method: "GET", path: path, token: token)
         } catch {
             return .stop(.offline)
         }
@@ -535,6 +579,20 @@ final class CoupleSyncEngine: ObservableObject {
             ?? documents.first(where: { $0.key == key })?.path
     }
 
+    /// Every engine request goes through here: a response that arrives after an account
+    /// change is thrown away before anything reads it.
+    private func request(
+        method: String,
+        path: String,
+        query: [URLQueryItem] = [],
+        body: [String: Any]? = nil,
+        token: String
+    ) async throws -> CovelaAPIClient.RawResponse {
+        let response = try await api.send(method: method, path: path, query: query, body: body, token: token)
+        guard isRunCurrent else { throw CancellationError() }
+        return response
+    }
+
     // MARK: - Pull
 
     private func pull(_ collection: CoupleSyncCollection, token: String, changed: inout Set<String>) async -> StepResult {
@@ -547,7 +605,7 @@ final class CoupleSyncEngine: ObservableObject {
 
             let response: CovelaAPIClient.RawResponse
             do {
-                response = try await api.send(method: "GET", path: collection.path, query: query, token: token)
+                response = try await request(method: "GET", path: collection.path, query: query, token: token)
             } catch {
                 return .stop(.offline)
             }
@@ -632,7 +690,7 @@ final class CoupleSyncEngine: ObservableObject {
     private func pull(_ document: CoupleSyncDocument, token: String, changed: inout Set<String>) async -> StepResult {
         let response: CovelaAPIClient.RawResponse
         do {
-            response = try await api.send(method: "GET", path: document.path, token: token)
+            response = try await request(method: "GET", path: document.path, token: token)
         } catch {
             CoupleSyncLog.event("pull \(document.key) offline")
             return .stop(.offline)
@@ -726,39 +784,76 @@ final class CoupleSyncEngine: ObservableObject {
 
     // MARK: - Retry
 
-    /// Automatic retries after server errors (5xx, e.g. the backend's VersionError when
-    /// both partners PATCH the profile at once) stop after this many in a row. The
-    /// outbox is kept; the next launch, foreground, pull to refresh or local edit tries
-    /// again. Offline retries are not capped.
-    static let maxAutomaticServerErrorRetries = 6
-
-    /// 15s, 30s, 60s … capped at 10 minutes.
+    /// Server errors (5xx, repeated 409): 15s, 30s, 60s … capped at 10 minutes, and
+    /// never stopped while the outbox has changes (PR #1 review r4712296247). At the
+    /// cap that is six requests an hour: cheap, and it recovers on its own.
     static func retryDelay(afterFailures failures: Int) -> TimeInterval {
         min(600, 15 * pow(2, Double(min(max(failures, 1) - 1, 6))))
     }
 
-    static func shouldRetryAutomatically(afterFailures failures: Int, isServerError: Bool) -> Bool {
-        !isServerError || failures <= maxAutomaticServerErrorRetries
+    /// Offline: 15s, 30s, 60s … capped at 5 minutes. Usually the network monitor
+    /// (`networkBecameAvailable`) starts the sync sooner.
+    static func offlineRetryDelay(afterFailures failures: Int) -> TimeInterval {
+        min(300, retryDelay(afterFailures: failures))
+    }
+
+    /// The device got a usable network path. If the last run failed for lack of
+    /// network, sync now instead of waiting for the timer. Ignored otherwise, and at
+    /// most once per 5 seconds (paths flap). iOS does not run this while suspended;
+    /// launch and foreground syncs cover that.
+    /// The app came back from the background: whether to sync now (the partner's
+    /// changes are expected to show then; there is no push on every setup). Not when
+    /// signed out or not a couple, not more than once per `foregroundMinimumGap`, and
+    /// while a retry is waiting (offline, server errors) only once per edit window,
+    /// like an edit, so app switches during an outage don't add requests.
+    func allowForegroundSync(now: Date = Date()) -> Bool {
+        guard isEnabled else { return false }
+        let gap = autoSyncNotBefore == nil ? Self.foregroundMinimumGap : Self.editAttemptWindow
+        if let last = lastForegroundSync, now.timeIntervalSince(last) < gap {
+            CoupleSyncLog.event("foreground sync skipped: last one \(Int(now.timeIntervalSince(last)))s ago")
+            return false
+        }
+        lastForegroundSync = now
+        return true
+    }
+
+    func networkBecameAvailable() {
+        guard status == .offline || consecutiveOfflineFailures > 0 else { return }
+        if let last = lastNetworkRestoredSync, Date().timeIntervalSince(last) < 5 { return }
+        lastNetworkRestoredSync = Date()
+        cancelScheduledRetry()
+        CoupleSyncLog.event("network restored; syncing now")
+        Task { await sync(trigger: .networkRestored) }
+    }
+
+    private func cancelScheduledRetry() {
+        retryTask?.cancel()
+        retryTask = nil
+        scheduledRetryDelay = nil
     }
 
     private func scheduleRetryIfNeeded() {
-        let isServerError: Bool = { if case .failed = status { return true } else { return false } }()
-        guard status == .offline || isServerError else { return }
-        consecutiveFailures += 1
-        guard Self.shouldRetryAutomatically(afterFailures: consecutiveFailures, isServerError: isServerError) else {
-            retryTask?.cancel()
-            retryTask = nil
-            autoSyncNotBefore = Date().addingTimeInterval(Self.retryDelay(afterFailures: consecutiveFailures))
-            CoupleSyncLog.event("auto retry stopped after \(consecutiveFailures - 1) server errors; outbox kept for the next trigger")
+        let delay: TimeInterval
+        switch status {
+        case .offline:
+            consecutiveOfflineFailures += 1
+            delay = Self.offlineRetryDelay(afterFailures: consecutiveOfflineFailures)
+        case .failed:
+            consecutiveServerFailures += 1
+            consecutiveOfflineFailures = 0
+            delay = Self.retryDelay(afterFailures: consecutiveServerFailures)
+        default:
             return
         }
-        let delay = Self.retryDelay(afterFailures: consecutiveFailures)
         autoSyncNotBefore = Date().addingTimeInterval(delay)
-        CoupleSyncLog.event("retry scheduled in \(Int(delay))s failures=\(consecutiveFailures)")
+        CoupleSyncLog.event("retry scheduled in \(Int(delay))s serverFailures=\(consecutiveServerFailures) offlineFailures=\(consecutiveOfflineFailures)")
         retryTask?.cancel()
+        scheduledRetryDelay = delay
         retryTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             guard !Task.isCancelled else { return }
+            self?.retryTask = nil
+            self?.scheduledRetryDelay = nil
             await self?.sync(trigger: .retry)
         }
     }
