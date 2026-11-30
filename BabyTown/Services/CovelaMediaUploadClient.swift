@@ -119,7 +119,9 @@ final class CovelaMediaUploadClient {
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.httpBody = body
 
-        print("[CovelaMediaUploadClient] POST \(url.absoluteString) — \(fieldName): \(fileName) (\(data.count) bytes)")
+        #if DEBUG
+        print("[CovelaMediaUploadClient] POST \(url.path) \(fieldName) (\(data.count) bytes)")
+        #endif
 
         let (responseData, response): (Data, URLResponse)
         do {
@@ -146,7 +148,9 @@ final class CovelaMediaUploadClient {
         guard decoded.result != false, let path = decoded.path, !path.isEmpty else {
             throw CovelaMediaUploadError.rejected(decoded.reason)
         }
-        print("[CovelaMediaUploadClient] uploaded → \(path)")
+        #if DEBUG
+        print("[CovelaMediaUploadClient] uploaded (\(path.count) chars)")
+        #endif
         return path
     }
 }
