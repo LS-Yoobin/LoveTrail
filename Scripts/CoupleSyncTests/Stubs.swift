@@ -130,6 +130,7 @@ class CovelaAPIClient {
         if FakeServer.shared.latencyNanos > 0 {
             try await Task.sleep(nanoseconds: FakeServer.shared.latencyNanos)
         }
+        if FakeServer.shared.offlineAll { throw URLError(.notConnectedToInternet) }
         if FakeServer.shared.offlineGets.contains(path), method == "GET" { throw URLError(.notConnectedToInternet) }
         return try FakeServer.shared.handle(method: method, path: path, query: query, body: body, token: token)
     }
@@ -147,6 +148,7 @@ enum CovelaMediaUploadError: LocalizedError {
 final class CovelaMediaUploadClient {
     static let shared = CovelaMediaUploadClient()
     func uploadJPEGData(_ data: Data, filename: String = "photo.jpg", quality: Int = 80) async throws -> String {
+        FakeServer.shared.uploadAttempts += 1
         if let error = FakeServer.shared.uploadError { throw error }
         if let forced = FakeServer.shared.uploadReturnsPath { return forced }
         return FakeServer.shared.storeMedia(data)

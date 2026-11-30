@@ -36,6 +36,8 @@ final class FakeServer {
     var ignoresBase = false
     /// Simulated network latency per request (cancellable, see Stubs.swift).
     var latencyNanos: UInt64 = 0
+    /// Every request fails as offline (no network at all).
+    var offlineAll = false
     /// GETs to these paths fail as offline.
     var offlineGets: Set<String> = []
     /// Every PATCH from these users answers 409 (e.g. a clock-skewed server).
@@ -45,6 +47,8 @@ final class FakeServer {
     /// Upload stub overrides.
     var uploadReturnsPath: String?
     var uploadError: Error?
+    /// Every JPEG upload attempt, whatever the answer.
+    var uploadAttempts = 0
 
     var requests: [(user: String, method: String, path: String)] = []
     func count(_ method: String, _ path: String, user: String? = nil) -> Int {

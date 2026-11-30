@@ -58,9 +58,17 @@ final class Phone {
     }
 
     /// What `DataPersistenceManager.saveUserAvatar(nil)` does: the user removed it.
-    func removeOwnPhoto() { device.ownAvatar = nil; device.ownAvatarRemovalPending = true }
+    func removeOwnPhoto() {
+        Device.current = device
+        device.ownAvatar = nil; device.ownAvatarRemovalPending = true
+        CoupleProfileSyncResource.noteOwnAvatarRemoved()
+    }
     /// What `saveUserAvatar(image)` does.
-    func setOwnPhoto(_ data: Data) { device.ownAvatar = data; device.ownAvatarRemovalPending = false }
+    func setOwnPhoto(_ data: Data) {
+        Device.current = device
+        device.ownAvatar = data; device.ownAvatarRemovalPending = false
+        CoupleProfileSyncResource.forgetOwnAvatarRemoval()
+    }
 
     var partnerNickname: String? { device.syncedPartnerNickname }
     var partnerAvatar: Data? { device.syncedPartnerAvatar }
@@ -351,8 +359,13 @@ await test("N6 upload rejected: server photo kept, no local path, no repeat PATC
     check(serverPath.map { FakeServer.media[$0] == photoA1 } == true, "server still has A's first photo")
     check(b.partnerNickname == "Ari6" && b.partnerAvatar == photoA1, "rename arrives, old photo kept")
     check(FakeServer.shared.count("PATCH", "couple/profile", user: a.id) == 2, "no repeat PATCH: \(FakeServer.shared.count("PATCH", "couple/profile", user: a.id))")
+    // PR #1 review r4712319598: the same refused photo is offered again only after
+    // the retry interval (shortened here), not on every cycle.
     FakeServer.shared.uploadError = nil
+    CoupleProfileSyncResource.rejectedUploadRetryInterval = 0.3
+    await sleepSeconds(0.4)
     await a.sync(); await b.sync()
+    CoupleProfileSyncResource.rejectedUploadRetryInterval = 6 * 3600
     check(b.partnerAvatar == photoA2, "new photo arrives once upload works")
 }
 
@@ -377,7 +390,10 @@ await test("N8 upload returning a file:// or local path is never sent as avatar_
           "invalid path sent: \(avatarValues(a.id))")
     check(FakeServer.shared.entries[a.id]?["avatar_path"] == nil, "server has no invalid path: \(avatarValues(a.id)) \(String(describing: FakeServer.shared.entries[a.id]))")
     FakeServer.shared.uploadReturnsPath = nil
+    CoupleProfileSyncResource.rejectedUploadRetryInterval = 0.3   // see N6
+    await sleepSeconds(0.4)
     await a.sync(); await b.sync()
+    CoupleProfileSyncResource.rejectedUploadRetryInterval = 6 * 3600
     check(b.partnerAvatar != nil, "valid upload works afterwards")
 }
 
@@ -431,7 +447,7 @@ await test("N11 concurrent PATCH, 500 then 409 on retry (stale base): own entry 
     check(b.engine.pendingChangeCount == 0, "outbox drained")
 }
 
-await test("N12 persistent 500: change kept (no data loss), auto retry backs off and stops") {
+await test("N12 persistent 500: change kept (no data loss), auto retry backs off") {
     let (a, _) = await pair()
     FakeServer.shared.alwaysFailPatches = true
     a.device.userNickname = "Ari12"
@@ -440,9 +456,7 @@ await test("N12 persistent 500: change kept (no data loss), auto retry backs off
     check(FakeServer.shared.count("PATCH", "couple/profile", user: a.id) == 1 + 5, "one PATCH per run, no tight loop")
     let delays = (1...7).map { CoupleSyncEngine.retryDelay(afterFailures: $0) }
     check(delays == [15, 30, 60, 120, 240, 480, 600], "backoff \(delays)")
-    check(CoupleSyncEngine.shouldRetryAutomatically(afterFailures: 6, isServerError: true), "retry up to cap")
-    check(!CoupleSyncEngine.shouldRetryAutomatically(afterFailures: 7, isServerError: true), "stop after cap")
-    check(CoupleSyncEngine.shouldRetryAutomatically(afterFailures: 50, isServerError: false), "offline not capped")
+    // PR #1 review r4712296247: retries no longer stop after a cap (see B2).
     FakeServer.shared.alwaysFailPatches = false
     await a.sync()
     check(FakeServer.shared.entries[a.id]?["nickname"] as? String == "Ari12", "delivered once the server recovers")
@@ -572,7 +586,284 @@ await test("R6 relaunch after a 409 recovery: state persisted, no extra PATCH, n
     check(a.engine.status == .idle && b.engine.status == .idle, "both idle")
 }
 
-check(FakeServer.everReceivedNullOrFileAvatar == 0, "avatar_path null or file: received \(FakeServer.everReceivedNullOrFileAvatar) times across all tests")
+// MARK: - QA 2026-11-27: coming back to the app syncs (it never did: scenePhase passes
+// through .inactive), without a sync per app switch and not while signed out.
+
+await test("G1 foreground: syncs on return, at most once per 10 s") {
+    let (a, _) = await pair()
+    Device.current = a.device
+    let t = Date()
+    check(a.engine.allowForegroundSync(now: t), "first return syncs")
+    check(!a.engine.allowForegroundSync(now: t.addingTimeInterval(3)), "a quick second app switch does not")
+    check(a.engine.allowForegroundSync(now: t.addingTimeInterval(11)), "after the gap it syncs again")
+}
+
+await test("G2 foreground: nothing when not a couple (signed out / not together)") {
+    let a = Phone("a", nickname: "Ari")
+    a.device.profile.relationshipStage = .prelude
+    Device.current = a.device
+    check(!a.engine.allowForegroundSync(), "no foreground sync outside a couple")
+}
+
+await test("G3 foreground during an outage: one attempt per 30 s window, like an edit; the retry stays scheduled") {
+    let (a, _) = await pair()
+    FakeServer.shared.offlineAll = true
+    a.device.userNickname = "Ari 2"; a.engine.localDidChange()
+    await a.sync()
+    let t = Date()
+    check(a.engine.scheduledRetryDelay != nil, "a retry is waiting")
+    check(a.engine.allowForegroundSync(now: t), "first return during the outage tries once")
+    check(!a.engine.allowForegroundSync(now: t.addingTimeInterval(15)), "not again within the 30 s window")
+    check(a.engine.allowForegroundSync(now: t.addingTimeInterval(31)), "next window")
+    FakeServer.shared.offlineAll = false
+}
+
+// MARK: - PR #1 review r4712296247: retries never stop with changes waiting
+
+await test("B1 offline failures don't count toward the server-error limit") {
+    let (a, _) = await pair()
+    a.device.userNickname = "AriB1"
+    FakeServer.shared.offlineAll = true
+    for _ in 0..<8 { _ = await a.sync() }            // a long subway ride
+    FakeServer.shared.offlineAll = false
+    FakeServer.shared.alwaysFailPatches = true
+    _ = await a.sync()                                // then one 500
+    check(a.engine.scheduledRetryDelay == 15, "first server error retries after 15s, got \(a.engine.scheduledRetryDelay.map { "\($0)" } ?? "nothing scheduled")")
+    FakeServer.shared.alwaysFailPatches = false
+    await a.sync()
+    check(a.engine.scheduledRetryDelay == nil, "retry cleared after success")
+}
+
+await test("B2 persistent 500: a retry is always scheduled (capped at 10 min), change kept") {
+    let (a, _) = await pair()
+    FakeServer.shared.alwaysFailPatches = true
+    a.device.userNickname = "AriB2"
+    var delays: [Double] = []
+    for _ in 0..<10 {
+        _ = await a.sync()
+        delays.append(a.engine.scheduledRetryDelay ?? -1)
+    }
+    check(!delays.contains(-1), "a run ended with changes waiting and no retry scheduled: \(delays)")
+    check(delays.last == 600, "capped at 600s: \(delays)")
+    check(a.engine.pendingChangeCount == 1, "change stays queued")
+    check(FakeServer.shared.count("PATCH", "couple/profile", user: a.id) == 1 + 10, "one PATCH per run, no tight loop")
+    FakeServer.shared.alwaysFailPatches = false
+    await a.sync()
+    check(FakeServer.shared.entries[a.id]?["nickname"] as? String == "AriB2", "delivered once the server recovers")
+    check(a.engine.scheduledRetryDelay == nil, "retry cleared after success")
+}
+
+await test("B3 an edit during backoff gets one attempt per window instead of waiting up to 10 min") {
+    let (a, _) = await pair()
+    CoupleSyncEngine.editAttemptWindow = 1
+    FakeServer.shared.failNextPatches = 1
+    a.device.userNickname = "AriB3"
+    _ = await a.sync()                               // 500 → backoff (15s)
+    await sleepSeconds(1.1)                          // outside the edit window
+    Device.current = a.device
+    a.engine.localDidChange()                        // the user edits again
+    await sleepSeconds(1.8)                          // debounce 1.5s + run
+    check(FakeServer.shared.entries[a.id]?["nickname"] as? String == "AriB3", "edit-triggered attempt went out during backoff")
+    let patches = FakeServer.shared.count("PATCH", "couple/profile", user: a.id)
+    FakeServer.shared.alwaysFailPatches = true
+    a.device.userNickname = "AriB3b"
+    _ = await a.sync()                               // fails → backoff
+    for _ in 0..<3 { a.engine.localDidChange(); await sleepSeconds(0.2) }   // burst of edits
+    await sleepSeconds(1.7)
+    check(FakeServer.shared.count("PATCH", "couple/profile", user: a.id) <= patches + 2, "burst coalesced to at most one edit attempt: \(FakeServer.shared.count("PATCH", "couple/profile", user: a.id) - patches)")
+    FakeServer.shared.alwaysFailPatches = false
+    CoupleSyncEngine.editAttemptWindow = 30
+    await a.sync()
+}
+
+await test("B4 network back: sync runs at once instead of waiting for the retry timer") {
+    let (a, b) = await pair()
+    FakeServer.shared.offlineAll = true
+    a.device.userNickname = "AriB4"
+    _ = await a.sync()
+    check(a.engine.status == .offline, "offline")
+    FakeServer.shared.offlineAll = false
+    Device.current = a.device
+    a.engine.networkBecameAvailable()
+    await sleepSeconds(0.3)
+    check(FakeServer.shared.entries[a.id]?["nickname"] as? String == "AriB4", "sent when the network returned")
+    let gets = FakeServer.shared.count("GET", "couple/profile", user: a.id)
+    a.engine.networkBecameAvailable()               // path flapping while online: ignored
+    await sleepSeconds(0.3)
+    check(FakeServer.shared.count("GET", "couple/profile", user: a.id) == gets, "no extra run while not offline")
+    _ = b
+}
+
+await test("B5 account change cancels a scheduled retry") {
+    let (a, _) = await pair()
+    FakeServer.shared.alwaysFailPatches = true
+    a.device.userNickname = "AriB5"
+    _ = await a.sync()
+    check(a.engine.scheduledRetryDelay != nil, "retry scheduled")
+    let c = Phone("c", nickname: "Cy")
+    Device.current = c.device
+    NotificationCenter.default.post(name: .covelaAccountDidChange, object: nil)
+    await sleepSeconds(0.3)
+    check(a.engine.scheduledRetryDelay == nil || a.engine.scheduledRetryDelay == 15, "old account's retry cancelled")
+    check(FakeServer.shared.count("PATCH", "couple/profile", user: a.id) == 2, "no further PATCH for the old account")
+    FakeServer.shared.alwaysFailPatches = false
+    Device.current = a.device
+    NotificationCenter.default.post(name: .covelaAccountDidChange, object: nil)
+    await sleepSeconds(0.3)
+    await a.sync()
+}
+
+// MARK: - PR #1 review r4712319598: a failed avatar upload is not retried every cycle
+
+/// Changes the photo, then runs `cycles` syncs; returns upload attempts during them.
+func uploadsOver(_ phone: Phone, cycles: Int) async -> Int {
+    let before = FakeServer.shared.uploadAttempts
+    for _ in 0..<cycles { _ = await phone.sync() }
+    return FakeServer.shared.uploadAttempts - before
+}
+
+for (label, error) in [("400", CovelaMediaUploadError.rejected("bad request")), ("413", CovelaMediaUploadError.rejected("too large"))] {
+    await test("C1 upload rejected (\(label)): the same photo is uploaded once, not every cycle; other changes still go out") {
+        let (a, b) = await pair(aAvatar: photoA1)
+        await b.sync()
+        FakeServer.shared.uploadError = error
+        a.setOwnPhoto(photoA2)
+        a.device.userNickname = "AriC1"
+        check(await uploadsOver(a, cycles: 5) == 1, "one attempt for the rejected photo")
+        await b.sync()
+        check(b.partnerNickname == "AriC1", "rename not blocked by the rejected photo")
+        check(serverPhoto(a.id) == photoA1, "server keeps the previous photo")
+        FakeServer.shared.uploadError = nil
+        a.setOwnPhoto(photoB2)                       // a different photo is tried at once
+        check(await uploadsOver(a, cycles: 2) == 1, "new photo uploaded")
+        check(serverPhoto(a.id) == photoB2, "new photo on the server")
+    }
+}
+
+await test("C2 upload answered 500 or offline: retried on later cycles, lands after recovery") {
+    let (a, b) = await pair(aAvatar: photoA1)
+    await b.sync()
+    FakeServer.shared.uploadError = CovelaMediaUploadError.httpError(500, "down")
+    a.setOwnPhoto(photoA2)
+    check(await uploadsOver(a, cycles: 3) == 3, "transient error retried each cycle")
+    FakeServer.shared.uploadError = CovelaMediaUploadError.network
+    check(await uploadsOver(a, cycles: 2) == 2, "offline retried each cycle")
+    FakeServer.shared.uploadError = nil
+    check(await uploadsOver(a, cycles: 2) == 1, "uploaded once the server is back")
+    await b.sync()
+    check(b.partnerAvatar == photoA2, "partner gets the photo after recovery")
+}
+
+await test("C3 upload succeeds but returns a file:// path: never used, not re-uploaded every cycle") {
+    let (a, b) = await pair(aAvatar: photoA1)
+    await b.sync()
+    FakeServer.shared.uploadReturnsPath = "file:///var/mobile/Containers/Data/x.jpg"
+    a.setOwnPhoto(photoA2)
+    check(await uploadsOver(a, cycles: 5) == 1, "one attempt")
+    check(!avatarValues(a.id).contains { $0.hasPrefix("file:") }, "file:// never sent")
+    FakeServer.shared.uploadReturnsPath = nil
+}
+
+await test("C4 a rejected photo is tried again after the retry interval (e.g. backend fixed)") {
+    let (a, _) = await pair(aAvatar: photoA1)
+    CoupleProfileSyncResource.rejectedUploadRetryInterval = 0.5
+    FakeServer.shared.uploadError = CovelaMediaUploadError.rejected("x")
+    a.setOwnPhoto(photoA2)
+    _ = await uploadsOver(a, cycles: 2)
+    FakeServer.shared.uploadError = nil
+    await sleepSeconds(0.6)
+    check(await uploadsOver(a, cycles: 1) == 1, "retried after the interval")
+    check(serverPhoto(a.id) == photoA2, "lands")
+    CoupleProfileSyncResource.rejectedUploadRetryInterval = 6 * 3600
+}
+
+// MARK: - PR #1 review r4712217277: a stale "removal pending" flag must never delete a newer photo
+
+/// Another phone of `user` sets a new photo (what its PATCH leaves on the server).
+func serverPhotoSetElsewhere(_ user: String, _ data: Data) {
+    FakeServer.shared.entries[user]?["avatar_path"] = FakeServer.shared.storeMedia(data)
+    FakeServer.shared.version += 1
+}
+func serverPhoto(_ user: String) -> Data? {
+    (FakeServer.shared.entries[user]?["avatar_path"] as? String).flatMap { FakeServer.media[$0] }
+}
+
+await test("P1 offline removal, then Reset, then a new photo set on another phone: the stale removal never clears it") {
+    let (a, b) = await pair(aAvatar: photoA1)
+    await b.sync()
+    FakeServer.shared.offlineAll = true
+    a.removeOwnPhoto()
+    await a.sync()                                  // removal can't be sent
+    a.engine.resetLocalState()                      // Reset / Start Over on this phone
+    a.device.ownAvatar = nil
+    FakeServer.shared.offlineAll = false
+    serverPhotoSetElsewhere(a.id, photoA2)
+    let mark = avatarValues(a.id).count
+    for _ in 0..<3 { await a.sync(); await b.sync() }
+    check(!avatarValues(a.id).dropFirst(mark).contains(""), "\"\" sent after Reset: \(avatarValues(a.id).dropFirst(mark))")
+    check(serverPhoto(a.id) == photoA2, "server keeps the newer photo")
+    check(b.partnerAvatar == photoA2, "partner sees the newer photo")
+    check(!a.device.ownAvatarRemovalPending, "obsolete removal flag cleared")
+}
+
+await test("P2 offline removal, then a new photo from another phone: the old removal is dropped, not re-sent") {
+    let (a, b) = await pair(aAvatar: photoA1)
+    await b.sync()
+    FakeServer.shared.offlineAll = true
+    a.removeOwnPhoto()
+    await a.sync()
+    FakeServer.shared.offlineAll = false
+    serverPhotoSetElsewhere(a.id, photoA2)
+    for _ in 0..<3 { await a.sync(); await b.sync() }
+    check(serverPhoto(a.id) == photoA2, "server keeps the newer photo (got \(serverPhoto(a.id).map { String(decoding: $0, as: UTF8.self) } ?? "none"))")
+    check(b.partnerAvatar == photoA2, "partner sees the newer photo")
+    check(!a.device.ownAvatarRemovalPending, "obsolete removal flag cleared")
+}
+
+await test("P3 removal then a new photo on the same phone: the new photo wins, no \"\" sent after it") {
+    let (a, b) = await pair(aAvatar: photoA1)
+    await b.sync()
+    FakeServer.shared.offlineAll = true
+    a.removeOwnPhoto()
+    await a.sync()
+    a.setOwnPhoto(photoA2)
+    FakeServer.shared.offlineAll = false
+    for _ in 0..<2 { await a.sync(); await b.sync() }
+    check(serverPhoto(a.id) == photoA2, "server has the new photo")
+    check(b.partnerAvatar == photoA2, "partner sees the new photo")
+}
+
+/// BAB-128: a run that is already talking to the server when the account changes
+/// (launch / foreground / retry, not just the debounced one) must not write the old
+/// couple's data into the new account's storage or sync state.
+await test("R7 account change during an in-flight launch run: old couple's data never lands in the new account") {
+    let (a, b) = await pair()
+    b.device.userNickname = "Bo-late"
+    await b.sync()                          // A now has something to pull
+    let c = Phone("c", nickname: "Cy")      // signed-in account that is not in A's couple
+    FakeServer.shared.members.remove(c.id)
+    FakeServer.shared.latencyNanos = 300_000_000
+    Device.current = a.device
+    let run = Task { await a.engine.sync(trigger: .launch) }
+    await sleepSeconds(0.15)                // the launch run is waiting on the network
+    Device.current = c.device               // log out of A, sign in as C
+    NotificationCenter.default.post(name: .covelaAccountDidChange, object: nil)
+    _ = await run.value
+    await sleepSeconds(1.5)
+    FakeServer.shared.latencyNanos = 0
+    check(c.device.syncedPartnerNickname == nil, "A's partner name written into C's storage: \(c.device.syncedPartnerNickname ?? "nil")")
+    check(c.device.serverCoupleProfileId == nil, "A's couple id written into C's storage")
+    let cState = CoupleSyncStateStore.load()
+    check(cState.serverUpdatedAt.isEmpty && cState.snapshots.isEmpty, "A's sync bookkeeping written into C's state")
+    check(a.device.syncedPartnerNickname == "Bo", "A's own data kept as it was: \(a.device.syncedPartnerNickname ?? "nil")")
+    Device.current = a.device               // A signs back in: catches up normally
+    NotificationCenter.default.post(name: .covelaAccountDidChange, object: nil)
+    await sleepSeconds(0.2)
+    await a.sync()
+    check(a.partnerNickname == "Bo-late", "A catches up after signing back in: \(a.partnerNickname ?? "nil")")
+}
+
+check(FakeServer.everReceivedNullOrFileAvatar == 0,"avatar_path null or file: received \(FakeServer.everReceivedNullOrFileAvatar) times across all tests")
 
 try? FileManager.default.removeItem(at: root)
 print(failures == 0 ? "\nALL PASSED" : "\n\(failures) CHECK(S) FAILED")
