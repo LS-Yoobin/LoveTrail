@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 // Stand-ins for the app types the real sync files depend on. Only what
 // CoupleSyncEngine, CoupleSyncState, SyncMedia and CoupleProfileSyncResource touch.
@@ -23,6 +24,11 @@ final class Device {
     var syncedPartnerAvatar: Data?
     var inviterName: String?
     var serverCoupleProfileId: String?
+    // Founding ("Your First Memories") data and moments, for the founding sync tests.
+    var moments: [Moment] = []
+    var foundingDates: [String: Date] = [:]
+    var serverFoundingDates: [String: Date] = [:]
+    var foundingPhotos: [String: Data] = [:]
 
     init(userId: String, root: URL) {
         self.userId = userId
@@ -96,6 +102,54 @@ final class DataPersistenceManager {
     func removeOtherPartnerAvatar() { d.syncedPartnerAvatar = nil }
 
     func saveServerCoupleProfileId(_ id: String) { d.serverCoupleProfileId = id }
+    func loadServerCoupleProfileId() -> String? { d.serverCoupleProfileId }
+
+    func loadMoments() -> [Moment] { d.moments }
+    func saveMoments(_ moments: [Moment]) { d.moments = moments }
+    func saveFoundingPhotoDate(_ date: Date, promptText: String) { d.foundingDates[promptText] = date }
+    func loadFoundingPhotoDate(promptText: String) -> Date? { d.foundingDates[promptText] ?? d.serverFoundingDates[promptText] }
+    func saveServerFoundingDate(_ date: Date?, promptText: String) { d.serverFoundingDates[promptText] = date }
+    func saveFoundingPhoto(_ jpeg: Data, promptText: String) { d.foundingPhotos[promptText] = jpeg }
+    func removeFoundingPhoto(promptText: String) {
+        d.foundingPhotos[promptText] = nil
+        d.foundingDates[promptText] = nil
+    }
+}
+
+// MARK: - Moments collaborators (founding sync tests)
+
+/// Thumbnails as files in the current phone's scope, like the app (the media registry
+/// recognises unchanged files by their stat).
+final class ThumbnailStore {
+    static let shared = ThumbnailStore()
+    func url(for id: UUID) -> URL { Device.current.scopeDirectory.appendingPathComponent("thumb-\(id.uuidString).jpg") }
+    func image(for id: UUID) -> UIImage? { nil }
+    func cache(_ image: UIImage, for id: UUID) {}
+    func importLegacyData(_ data: Data, for id: UUID) {}
+    func persistIfNeeded(for id: UUID) {}
+    func fileData(for id: UUID) -> Data? { try? Data(contentsOf: url(for: id)) }
+    func storeDownloadedJPEG(_ data: Data, for id: UUID) { try? data.write(to: url(for: id)) }
+    func remove(for id: UUID) { try? FileManager.default.removeItem(at: url(for: id)) }
+}
+
+final class MomentVideoStore {
+    static let shared = MomentVideoStore()
+    func resolvedURL(for id: UUID, fileName: String?) -> URL? { nil }
+    func storeDownloadedVideo(_ data: Data, for id: UUID) {}
+    func url(for id: UUID) -> URL { Device.current.scopeDirectory.appendingPathComponent("\(id).mov") }
+    func fileName(for id: UUID) -> String { "\(id).mov" }
+}
+
+enum LocalPolaroidStore { static func storedEntryIDs() -> [UUID] { [] } }
+
+/// Mirrors only HomeViewModel.foundingPrompts / isFoundingMoment; run.sh checks the
+/// real source still has the same prompts and predicate.
+enum HomeViewModel {
+    static let foundingPrompts: Set<String> = ["When we first met", "When we became official"]
+    static func isFoundingMoment(_ moment: Moment) -> Bool {
+        guard let prompt = moment.promptText else { return false }
+        return foundingPrompts.contains(prompt)
+    }
 }
 
 // MARK: - Network

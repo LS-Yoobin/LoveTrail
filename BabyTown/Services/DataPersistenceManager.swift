@@ -411,13 +411,44 @@ final class DataPersistenceManager {
         userDefaults.set(date.timeIntervalSince1970, forKey: key)
     }
 
+    /// The founding date shown for a prompt: the one picked in "Your First Memories"
+    /// (or adopted from the couple's synced founding moment), else the date the server
+    /// has for the couple. For "official" that is the invite acceptance time, used only
+    /// as a default when no one picked a date (product decision 2026-11-27).
     func loadFoundingPhotoDate(promptText: String) -> Date? {
         let key = promptText == "When we became official"
             ? foundingOfficialDateKey
             : foundingFirstMetDateKey
         let interval = userDefaults.double(forKey: key)
-        guard interval > 0 else { return nil }
-        return Date(timeIntervalSince1970: interval)
+        if interval > 0 { return Date(timeIntervalSince1970: interval) }
+        let serverInterval = userDefaults.double(forKey: Self.serverFoundingDateKey(promptText))
+        return serverInterval > 0 ? Date(timeIntervalSince1970: serverInterval) : nil
+    }
+
+    private static func serverFoundingDateKey(_ promptText: String) -> String {
+        promptText == "When we became official" ? "serverOfficialDate" : "serverFirstMetDate"
+    }
+
+    /// Couple sync stores the server's `official_date` / `first_met_date` here (a
+    /// default only; never sent back).
+    func saveServerFoundingDate(_ date: Date?, promptText: String) {
+        let key = Self.serverFoundingDateKey(promptText)
+        if let date { userDefaults.set(date.timeIntervalSince1970, forKey: key) } else { userDefaults.removeObject(forKey: key) }
+    }
+
+    /// The couple's founding photo arrived from sync: keep `pinned_photos` in step,
+    /// since HomeViewModel rebuilds founding moments from it.
+    func saveFoundingPhoto(_ jpeg: Data, promptText: String) {
+        let url = promptText == "When we became official" ? officialPhotoURL : firstMetPhotoURL
+        try? jpeg.write(to: url, options: .atomic)
+    }
+
+    /// The couple's founding moment was deleted on the server: drop its pinned photo
+    /// and date too, or it would be rebuilt (and uploaded) on the next launch.
+    func removeFoundingPhoto(promptText: String) {
+        let isOfficial = promptText == "When we became official"
+        try? fileManager.removeItem(at: isOfficial ? officialPhotoURL : firstMetPhotoURL)
+        userDefaults.removeObject(forKey: isOfficial ? foundingOfficialDateKey : foundingFirstMetDateKey)
     }
 
     func pinnedPhotoFileModificationDate(promptText: String) -> Date? {
@@ -1304,6 +1335,7 @@ final class DataPersistenceManager {
             foundingOfficialDateKey, foundingFirstMetDateKey, celebratedMomentMilestonesKey,
             petNeedsNotifiedWhileLowKey, petMissesYouNotifiedForInteractionAtKey,
             inviterNameKey, syncedPartnerNicknameKey, hasUnreadMailKey, serverCoupleProfileIdKey,
+            Self.serverFoundingDateKey("When we became official"), Self.serverFoundingDateKey("When we first met"),
         ] {
             userDefaults.removeObject(forKey: key)
         }
@@ -1365,6 +1397,8 @@ final class DataPersistenceManager {
         userDefaults.removeObject(forKey: appJoinedDateKey)
         userDefaults.removeObject(forKey: foundingOfficialDateKey)
         userDefaults.removeObject(forKey: foundingFirstMetDateKey)
+        userDefaults.removeObject(forKey: Self.serverFoundingDateKey("When we became official"))
+        userDefaults.removeObject(forKey: Self.serverFoundingDateKey("When we first met"))
         userDefaults.removeObject(forKey: colorThemeKey)
         userDefaults.removeObject(forKey: partnerEmailKey)
         userDefaults.removeObject(forKey: userEmailKey)

@@ -1,4 +1,5 @@
 import AVFoundation
+import CryptoKit
 import Foundation
 import UIKit
 
@@ -10,9 +11,18 @@ import UIKit
 /// Kept local:
 /// - Pin state (each partner pins their own), Photos-library asset ids, "added from
 ///   On This Day", country.
-/// - Founding moments ("When we first met" / "When we became official"). Each device
-///   creates its own from its pinned photos and repairs duplicates by prompt, so
-///   syncing them would duplicate them and then delete the partner's copy.
+///
+/// Founding moments ("Your First Memories": "When we first met" / "When we became
+/// official") are shared by the couple (product decision 2026-11-27). Each device
+/// re-creates them with a new local id whenever the photo changes, so they are not
+/// matched by local id: each prompt maps to one fixed server id per couple
+/// (`foundingRecordId`). They sync once the server couple id is known.
+/// - The first one written to the server wins: a device's first write sends a base
+///   of 1970, so the server answers 409 if the record already exists and this device
+///   adopts the server's version instead of overwriting it.
+/// - A different photo this device had before adopting is kept as a regular moment.
+/// - The moment's timestamp is the founding date; `CoupleProfileSyncResource` mirrors
+///   adopted dates into `first_met_date` / `official_date`.
 /// Reels sync as video (`media_type: video`, uploaded through the file server's
 /// `video` field). The server keeps one media file per moment, so the partner's phone
 /// makes the thumbnail from the video.
@@ -51,25 +61,86 @@ final class MomentsSyncResource: CoupleSyncCollection, CoupleSyncMediaHandling {
     }
     private static func wantedMediaKey(_ recordId: String) -> String { "moment.\(recordId).wanted" }
 
-    private static func isSynced(_ moment: Moment) -> Bool {
-        !HomeViewModel.isFoundingMoment(moment)
-    }
-
     private static func isFoundingPrompt(_ prompt: String?) -> Bool {
         guard let prompt else { return false }
         return HomeViewModel.foundingPrompts.contains(prompt)
     }
 
-    private var syncedMoments: [Moment] {
-        dpm.loadMoments().filter(Self.isSynced)
+    // MARK: Founding moments
+
+    /// Fixed order, so `syncedEntries()` is deterministic.
+    static let foundingPromptOrder = ["When we became official", "When we first met"]
+
+    /// The server id of a founding moment: the same on both phones of a couple, and
+    /// different for every couple (first 12 bytes of a SHA-256).
+    static func foundingRecordId(coupleProfileId: String, prompt: String) -> String {
+        let digest = SHA256.hash(data: Data("covela.founding.v1|\(coupleProfileId.lowercased())|\(prompt)".utf8))
+        return digest.prefix(12).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// The founding moment shown for a prompt (HomeViewModel keeps one; if a stale
+    /// duplicate exists, the most recently pinned wins, like its repair).
+    static func canonicalFounding(in moments: [Moment], prompt: String) -> Moment? {
+        moments.filter { $0.promptText == prompt }
+            .max { ($0.pinnedAt ?? .distantPast) < ($1.pinnedAt ?? .distantPast) }
+    }
+
+    private static func adoptedKey(_ recordId: String) -> String { "founding.adopted.\(recordId)" }
+    private static func serverDeletedKey(_ recordId: String) -> String { "founding.deleted.\(recordId)" }
+    private static let firstWriteBase = "1970-01-01T00:00:00.000Z"
+
+    /// Whether this device has seen the couple's founding record for `prompt` on the
+    /// server (its own write came back, or the partner's was adopted).
+    static func isFoundingAdopted(prompt: String, dpm: DataPersistenceManager = .shared, registry: SyncMediaRegistry = .shared) -> Bool {
+        guard let couple = dpm.loadServerCoupleProfileId() else { return false }
+        return registry.entry(for: adoptedKey(foundingRecordId(coupleProfileId: couple, prompt: prompt))) != nil
+    }
+
+    private var coupleProfileId: String? { dpm.loadServerCoupleProfileId() }
+
+    /// Founding prompt for a server id of this couple, if it is one. On the first sync
+    /// moments are pulled before the couple profile, so the couple id may come from
+    /// the record itself (`couple_profile_id`, set by the server for this couple).
+    private func foundingPrompt(forRecordId recordId: String, dto: [String: Any]? = nil) -> String? {
+        guard let couple = coupleProfileId ?? (dto?["couple_profile_id"] as? String) else { return nil }
+        return Self.foundingPromptOrder.first { Self.foundingRecordId(coupleProfileId: couple, prompt: $0) == recordId }
+    }
+
+    /// Every moment that syncs, with its server id: regular moments by their local id,
+    /// founding moments by their fixed couple id (only once the couple id is known).
+    private func syncedEntries(_ moments: [Moment]? = nil) -> [(moment: Moment, recordId: String)] {
+        let all = moments ?? dpm.loadMoments()
+        var entries = all.filter { !HomeViewModel.isFoundingMoment($0) }
+            .map { (moment: $0, recordId: SyncIDCodec.objectId(for: $0.id)) }
+        if let couple = coupleProfileId {
+            for prompt in Self.foundingPromptOrder {
+                guard let founding = Self.canonicalFounding(in: all, prompt: prompt) else { continue }
+                entries.append((moment: founding, recordId: Self.foundingRecordId(coupleProfileId: couple, prompt: prompt)))
+            }
+        }
+        return entries
+    }
+
+    /// This device's founding record is on the server now: later partner edits are
+    /// edits of the shared record, not a first adoption.
+    func didWrite(recordId: String) {
+        guard foundingPrompt(forRecordId: recordId) != nil else { return }
+        registry.record(key: Self.adoptedKey(recordId), remotePath: "1", fingerprint: nil)
+        registry.remove(key: Self.serverDeletedKey(recordId))
+    }
+
+    func baseForFirstWrite(recordId: String) -> String? {
+        guard foundingPrompt(forRecordId: recordId) != nil else { return nil }
+        // After the partner deleted it, re-creating it here is a deliberate new write.
+        if registry.entry(for: Self.serverDeletedKey(recordId)) != nil { return nil }
+        return Self.firstWriteBase
     }
 
     // MARK: Collection
 
     func localRecords() -> [String: [String: Any]] {
         var records: [String: [String: Any]] = [:]
-        for moment in syncedMoments {
-            let recordId = SyncIDCodec.objectId(for: moment.id)
+        for (moment, recordId) in syncedEntries() {
             let media = mediaFile(for: moment)
             var body: [String: Any?] = [
                 "media_type": media.type,
@@ -83,8 +154,30 @@ final class MomentsSyncResource: CoupleSyncCollection, CoupleSyncMediaHandling {
             if let latitude = moment.latitude, let longitude = moment.longitude {
                 body["coordinates"] = ["latitude": latitude, "longitude": longitude]
             }
-            if let mediaPath = registry.remotePath(for: Self.mediaKey(recordId), fileAt: media.url) {
+            // While the partner's file for this record is still being downloaded, the
+            // record already *is* that file: report its path. Otherwise the download
+            // reads as a local change and is written back, which bumps the record's
+            // `updated_at` and turns the author's next edit into a false 409 (dropped).
+            // This holds even when an older file is still on disk under the same local
+            // id: a first memory the partner edited keeps this device's row and file
+            // until the new photo arrives (QA 2026-11-27, F11). This device's own new
+            // photo is never hidden by it: uploading clears the pending download.
+            let downloaded = registry.entry(for: Self.mediaKey(recordId))?.remotePath
+            let pending = registry.entry(for: Self.wantedMediaKey(recordId))?.remotePath
+            let mediaPath: String?
+            if let pending, pending != downloaded {
+                mediaPath = pending
+            } else {
+                mediaPath = registry.remotePath(for: Self.mediaKey(recordId), fileAt: media.url) ?? pending
+            }
+            if let mediaPath {
                 body["media_path"] = mediaPath
+            }
+            // A founding record is first written only with its photo, so a record
+            // without one can never become the couple's "first on the server".
+            if mediaPath == nil, HomeViewModel.isFoundingMoment(moment),
+               registry.entry(for: Self.adoptedKey(recordId)) == nil {
+                continue
             }
             records[recordId] = SyncJSON.compacted(body)
         }
@@ -94,7 +187,11 @@ final class MomentsSyncResource: CoupleSyncCollection, CoupleSyncMediaHandling {
     func comparableBody(fromServer dto: [String: Any]) -> [String: Any]? {
         guard let timestamp = SyncJSON.date(from: dto["timestamp"]) else { return nil }
         let prompt = Self.nonEmpty(dto["prompt"] as? String)
-        guard !Self.isFoundingPrompt(prompt) else { return nil }
+        if Self.isFoundingPrompt(prompt) {
+            // Only this couple's fixed record for that prompt is a founding moment.
+            let recordId = (dto["id"] as? String)?.lowercased() ?? ""
+            guard foundingPrompt(forRecordId: recordId, dto: dto) == prompt else { return nil }
+        }
 
         var body: [String: Any?] = [
             "media_type": (dto["media_type"] as? String) == "video" ? "video" : "photo",
@@ -118,7 +215,7 @@ final class MomentsSyncResource: CoupleSyncCollection, CoupleSyncMediaHandling {
         let polaroidIDs = LocalPolaroidStore.storedEntryIDs()
 
         moments.removeAll { moment in
-            guard Self.isSynced(moment) else { return false }
+            guard !HomeViewModel.isFoundingMoment(moment) else { return false }
             let recordId = SyncIDCodec.objectId(for: moment.id)
             guard deleted.contains(recordId) else { return false }
             thumbnails.remove(for: moment.id)
@@ -126,12 +223,24 @@ final class MomentsSyncResource: CoupleSyncCollection, CoupleSyncMediaHandling {
             registry.remove(key: Self.wantedMediaKey(recordId))
             return true
         }
+        for recordId in deleted {
+            guard let prompt = foundingPrompt(forRecordId: recordId) else { continue }
+            applyFoundingDeletion(prompt: prompt, recordId: recordId, in: &moments)
+        }
 
         for dto in upserts {
             guard let recordId = (dto["id"] as? String)?.lowercased(),
                   let timestamp = SyncJSON.date(from: dto["timestamp"]) else { continue }
             let prompt = Self.nonEmpty(dto["prompt"] as? String)
-            guard !Self.isFoundingPrompt(prompt) else { continue }
+            if Self.isFoundingPrompt(prompt) {
+                guard let prompt, foundingPrompt(forRecordId: recordId, dto: dto) == prompt else { continue }
+                if coupleProfileId == nil, let couple = dto["couple_profile_id"] as? String {
+                    // Same value the couple profile pull would save a moment later.
+                    dpm.saveServerCoupleProfileId(couple)
+                }
+                applyFoundingUpsert(dto, prompt: prompt, recordId: recordId, timestamp: timestamp, in: &moments)
+                continue
+            }
 
             let index = moments.firstIndex { SyncIDCodec.matches($0.id, objectId: recordId) }
             let existing = index.map { moments[$0] }
@@ -182,11 +291,92 @@ final class MomentsSyncResource: CoupleSyncCollection, CoupleSyncMediaHandling {
         dpm.saveMoments(moments)
     }
 
+    /// The couple's founding record for `prompt` arrived (the partner's, or this
+    /// device's own write coming back).
+    private func applyFoundingUpsert(_ dto: [String: Any], prompt: String, recordId: String, timestamp: Date, in moments: inout [Moment]) {
+        let existing = Self.canonicalFounding(in: moments, prompt: prompt)
+        let serverPath = Self.nonEmpty(dto["media_path"] as? String)
+        let ownPath = registry.entry(for: Self.mediaKey(recordId))?.remotePath
+        let adopted = registry.entry(for: Self.adoptedKey(recordId)) != nil
+
+        if let existing, !adopted, serverPath != ownPath {
+            // First time this device sees the couple's record and it isn't the photo
+            // this device uploaded: the record on the server wins, and the photo this
+            // device had is kept as a regular moment (product decision 2026-11-27).
+            moments.append(Self.regularCopy(of: existing, thumbnails: thumbnails))
+            registry.remove(key: Self.mediaKey(recordId))
+            CoupleSyncLog.event("founding \(Self.logName(prompt)) adopted from server; local photo kept as a moment")
+        }
+
+        let localId = existing?.id ?? SyncIDCodec.uuid(forObjectId: recordId) ?? UUID()
+        var founding = Moment(syncedId: localId, dateTaken: timestamp, copying: existing)
+        founding.promptText = prompt
+        founding.isPinned = true
+        founding.pinnedAt = existing?.pinnedAt ?? Date()
+        founding.placeName = Self.nonEmpty(dto["place_name"] as? String)
+        let caption = dto["caption"] as? String ?? ""
+        founding.caption = caption.isEmpty ? nil : caption
+        if let coordinates = Self.coordinates(from: dto) {
+            founding.latitude = coordinates.latitude
+            founding.longitude = coordinates.longitude
+        } else {
+            founding.latitude = nil
+            founding.longitude = nil
+        }
+        moments.removeAll { $0.promptText == prompt }
+        moments.append(founding)
+
+        registry.record(key: Self.adoptedKey(recordId), remotePath: "1", fingerprint: nil)
+        registry.remove(key: Self.serverDeletedKey(recordId))
+        dpm.saveFoundingPhotoDate(timestamp, promptText: prompt)
+
+        if let serverPath, registry.entry(for: Self.mediaKey(recordId))?.remotePath != serverPath {
+            registry.record(key: Self.wantedMediaKey(recordId), remotePath: serverPath, fingerprint: nil)
+            if let url = dto["media_url"] as? String { signedMediaURLs[recordId] = url }
+        }
+    }
+
+    /// The couple's founding record for `prompt` was deleted on the server.
+    private func applyFoundingDeletion(prompt: String, recordId: String, in moments: inout [Moment]) {
+        let adopted = registry.entry(for: Self.adoptedKey(recordId)) != nil
+        registry.record(key: Self.serverDeletedKey(recordId), remotePath: "1", fingerprint: nil)
+        registry.remove(key: Self.adoptedKey(recordId))
+        registry.remove(key: Self.wantedMediaKey(recordId))
+        // A founding moment this device never synced is not the deleted one: keep it;
+        // it is written again as a new record.
+        guard adopted else { return }
+        for moment in moments where moment.promptText == prompt { thumbnails.remove(for: moment.id) }
+        moments.removeAll { $0.promptText == prompt }
+        registry.remove(key: Self.mediaKey(recordId))
+        // Otherwise HomeViewModel rebuilds it from the pinned photo on the next launch.
+        dpm.removeFoundingPhoto(promptText: prompt)
+    }
+
+    /// A founding moment turned into an ordinary moment (new id, unpinned, no prompt),
+    /// with its own copy of the photo.
+    private static func regularCopy(of founding: Moment, thumbnails: ThumbnailStore) -> Moment {
+        var copy = Moment(syncedId: UUID(), dateTaken: founding.dateTaken, copying: founding)
+        copy.promptText = nil
+        copy.isPinned = false
+        copy.pinnedAt = nil
+        copy.placeName = founding.placeName
+        copy.caption = founding.caption
+        copy.latitude = founding.latitude
+        copy.longitude = founding.longitude
+        if let data = thumbnails.fileData(for: founding.id) {
+            thumbnails.storeDownloadedJPEG(data, for: copy.id)
+        }
+        return copy
+    }
+
+    private static func logName(_ prompt: String) -> String {
+        prompt == "When we first met" ? "firstMet" : "official"
+    }
+
     // MARK: Media
 
     func uploadPendingMedia() async throws {
-        for moment in syncedMoments {
-            let recordId = SyncIDCodec.objectId(for: moment.id)
+        for (moment, recordId) in syncedEntries() {
             let media = mediaFile(for: moment)
             // Cheap stat-based check first; only new or changed files are read.
             guard registry.remotePath(for: Self.mediaKey(recordId), fileAt: media.url) == nil else { continue }
@@ -211,6 +401,10 @@ final class MomentsSyncResource: CoupleSyncCollection, CoupleSyncMediaHandling {
                     fingerprint: SyncMediaRegistry.fingerprint(of: data),
                     fileStamp: SyncMediaRegistry.fileStamp(at: media.url)
                 )
+                // This device's new file replaces whatever partner file was still
+                // marked for download; otherwise that older file would be downloaded
+                // over the new one (founding photos change; found in F3/F4).
+                registry.remove(key: Self.wantedMediaKey(recordId))
             } catch SyncMediaTransfer.TransferError.rejected {
                 continue
             }
@@ -220,8 +414,7 @@ final class MomentsSyncResource: CoupleSyncCollection, CoupleSyncMediaHandling {
     func downloadPendingMedia() async -> Bool {
         var wroteAny = false
         var reelIDs: [UUID] = []
-        for moment in syncedMoments {
-            let recordId = SyncIDCodec.objectId(for: moment.id)
+        for (moment, recordId) in syncedEntries() {
             guard let wantedEntry = registry.entry(for: Self.wantedMediaKey(recordId)),
                   registry.entry(for: Self.mediaKey(recordId))?.remotePath != wantedEntry.remotePath else { continue }
             let wanted = wantedEntry.remotePath
@@ -240,6 +433,11 @@ final class MomentsSyncResource: CoupleSyncCollection, CoupleSyncMediaHandling {
             } else {
                 thumbnails.storeDownloadedJPEG(data, for: moment.id)
                 storedURL = thumbnails.url(for: moment.id)
+                // A founding photo also lives in pinned_photos, which HomeViewModel
+                // rebuilds founding moments from; keep it the couple's photo.
+                if let prompt = moment.promptText, Self.isFoundingPrompt(prompt) {
+                    dpm.saveFoundingPhoto(data, promptText: prompt)
+                }
             }
             registry.record(
                 key: Self.mediaKey(recordId),

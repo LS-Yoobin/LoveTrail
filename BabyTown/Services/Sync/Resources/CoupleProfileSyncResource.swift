@@ -81,12 +81,37 @@ final class CoupleProfileSyncResource: CoupleSyncDocument, CoupleSyncServerOwned
         if let avatar = ownAvatarBodyValue() {
             own["avatar_path"] = avatar
         }
-        return [
+        var body: [String: Any] = [
             "note": profile.profileNote ?? "",
             "mood": profile.profileNoteMood?.rawValue ?? "",
             "partner_profile": own,
         ]
+        for (field, date) in adoptedFoundingDates() {
+            body[field] = SyncJSON.string(from: date)
+        }
+        return body
     }
+
+    /// "Your First Memories" dates the couple shares (product decision 2026-11-27): the
+    /// date picked there wins over the server's automatic `official_date` (invite
+    /// acceptance time). Only dates of founding moments already confirmed on the
+    /// server are sent, so a date this phone had before adopting the partner's never
+    /// overwrites it. The founding moment's timestamp is the source; this mirrors it.
+    private func adoptedFoundingDates() -> [String: Date] {
+        let moments = dpm.loadMoments()
+        var dates: [String: Date] = [:]
+        for (prompt, field) in Self.foundingDateFields {
+            guard MomentsSyncResource.isFoundingAdopted(prompt: prompt, dpm: dpm, registry: registry),
+                  let founding = MomentsSyncResource.canonicalFounding(in: moments, prompt: prompt) else { continue }
+            dates[field] = founding.dateTaken
+        }
+        return dates
+    }
+
+    private static let foundingDateFields = [
+        ("When we first met", "first_met_date"),
+        ("When we became official", "official_date"),
+    ]
 
     func comparableBody(fromServer dto: [String: Any]) -> [String: Any] {
         let own = partnerEntry(in: dto, own: true)
@@ -96,11 +121,16 @@ final class CoupleProfileSyncResource: CoupleSyncDocument, CoupleSyncServerOwned
         if let path = own?["avatar_path"] as? String, CovelaMediaPath.isValidRemoteMediaPath(path) {
             ownBody["avatar_path"] = path
         }
-        return [
+        var body: [String: Any] = [
             "note": dto["note"] as? String ?? "",
             "mood": dto["mood"] as? String ?? "",
             "partner_profile": ownBody,
         ]
+        // Same keys `localBody()` sends: only for adopted founding dates.
+        for field in adoptedFoundingDates().keys {
+            body[field] = SyncJSON.date(from: dto[field]).map(SyncJSON.string(from:)) ?? ""
+        }
+        return body
     }
 
     func serverHasContent(_ dto: [String: Any]) -> Bool {
@@ -202,6 +232,10 @@ final class CoupleProfileSyncResource: CoupleSyncDocument, CoupleSyncServerOwned
     /// Only ever writes the partner slots, never this user's own nickname or photo.
     func applyServerOwnedFields(_ dto: [String: Any]) -> Bool {
         recordServerOwnAvatar(in: dto)
+        // Defaults shown while no founding date was picked (never sent back).
+        for (prompt, field) in Self.foundingDateFields {
+            dpm.saveServerFoundingDate(SyncJSON.date(from: dto[field]), promptText: prompt)
+        }
         let entryCount = (dto["partner_profiles"] as? [[String: Any]])?.count ?? -1
         let hasOwn = partnerEntry(in: dto, own: true) != nil
         // No partner entry yet (the partner has not synced): keep what is stored.

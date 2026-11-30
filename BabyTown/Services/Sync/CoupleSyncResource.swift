@@ -30,6 +30,20 @@ protocol CoupleSyncCollection: AnyObject {
     /// Writes server changes into local storage. Must keep local-only fields
     /// (pins, cached media, …) on records that already exist locally.
     func applyRemote(upserts: [[String: Any]], deletedIds: [String])
+
+    /// `base_updated_at` to send when this device creates a record it has never seen on
+    /// the server, or `nil` (the default) to send none. A very old base makes the
+    /// server answer 409 if the record already exists, so the first write wins and
+    /// this device adopts it instead of overwriting it (founding moments use this).
+    func baseForFirstWrite(recordId: String) -> String?
+
+    /// Called after the server accepted this device's upsert of `recordId` (2xx).
+    func didWrite(recordId: String)
+}
+
+extension CoupleSyncCollection {
+    func baseForFirstWrite(recordId: String) -> String? { nil }
+    func didWrite(recordId: String) {}
 }
 
 /// A single couple document synced with `GET <path>` and `PUT`/`PATCH <path>`
