@@ -1,5 +1,27 @@
 import Foundation
 import Combine
+import os
+
+/// Step-by-step couple sync diagnostics (BAB-147), so a failed first profile sync shows
+/// where it stopped: gate → media upload → push (PATCH) → pull (GET) → apply.
+///
+/// Messages are built only from step names, resource keys, HTTP statuses, server
+/// reason codes, counts and booleans. Never pass ids, names, tokens, emails, media
+/// paths or URLs. Visible in Console.app / Xcode with subsystem `LS.Covela`, category
+/// `CoupleSync`; the last 100 events are also kept in memory (`recent`).
+enum CoupleSyncLog {
+    private static let logger = Logger(subsystem: "LS.Covela", category: "CoupleSync")
+    nonisolated(unsafe) private(set) static var recent: [String] = []
+    /// Total events logged so far (not capped like `recent`).
+    nonisolated(unsafe) private(set) static var eventCount = 0
+
+    static func event(_ message: String) {
+        logger.notice("\(message, privacy: .public)")
+        eventCount += 1
+        recent.append(message)
+        if recent.count > 100 { recent.removeFirst(recent.count - 100) }
+    }
+}
 
 extension Notification.Name {
     /// Posted on the main actor after pulled server changes were written to local
@@ -23,7 +45,7 @@ final class CoupleSyncEngine: ObservableObject {
     static let shared = CoupleSyncEngine()
 
     enum Trigger: String {
-        case launch, foreground, localChange, retry, silentPush, pullToRefresh, accountChange, backgroundRefresh, manual
+        case launch, foreground, localChange, retry, silentPush, pullToRefresh, accountChange, backgroundRefresh, manual, paired, networkRestored
     }
 
     enum Status: Equatable {
@@ -56,9 +78,39 @@ final class CoupleSyncEngine: ObservableObject {
     private var rerunRequested = false
     private var isApplyingRemote = false
     private var debounceTask: Task<Void, Never>?
+    /// Syncs started by the debounce, tracked only so an account change can cancel them.
+    private var debouncedSyncs: [UUID: Task<Void, Never>] = [:]
+    /// After a failed run, `localChange` triggers wait until the scheduled retry instead
+    /// of starting a new run every 1.5s (BAB-147 409 loop). Other triggers ignore it.
+    /// A fresh edit still gets one attempt per `editAttemptWindow` (PR #1 r4712296247).
+    private var autoSyncNotBefore: Date?
+    /// During a backoff, at most one edit-triggered attempt per this many seconds;
+    /// bursts of edits inside the window wait for the scheduled retry.
+    static var editAttemptWindow: TimeInterval = 30
+    private var lastEditTriggeredAttempt: Date?
+    /// Delay of the retry that is currently scheduled; `nil` when none is.
+    private(set) var scheduledRetryDelay: TimeInterval?
+    /// Consecutive 409s per `resource/recordId` without a successful write in between.
+    private var conflictStreaks: [String: Int] = [:]
+    /// A write that keeps getting 409 after refetching is not retried in a tight loop:
+    /// the run stops and normal backoff applies.
+    static let maxConsecutiveConflicts = 3
     private var retryTask: Task<Void, Never>?
-    private var consecutiveFailures = 0
+    /// Counted separately: an offline streak (subway) says nothing about the server.
+    private var consecutiveServerFailures = 0
+    private var consecutiveOfflineFailures = 0
+    private var lastNetworkRestoredSync: Date?
+    /// Least time between two syncs started by coming back to the app, so switching
+    /// between apps doesn't start a full sync every time.
+    static var foregroundMinimumGap: TimeInterval = 10
+    private var lastForegroundSync: Date?
     private var accountObserver: NSObjectProtocol?
+    /// Bumped on every account change. A run only keeps working while the epoch it
+    /// started with is still current (BAB-128): a response that arrives after the user
+    /// switched accounts belongs to the previous couple and is discarded unread.
+    private var accountEpoch = 0
+    private var runEpoch = 0
+    private var isRunCurrent: Bool { runEpoch == accountEpoch }
 
     private let api: CovelaAPIClient
     private let pageLimit = 100
@@ -101,8 +153,33 @@ final class CoupleSyncEngine: ObservableObject {
         debounceTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             guard !Task.isCancelled else { return }
-            await self?.sync(trigger: .localChange)
+            self?.startDebouncedSync()
         }
+    }
+
+    /// Runs the debounced sync as its own task. Cancelling `debounceTask` (every new
+    /// local save does) must only cancel the wait, never a run already talking to the
+    /// server: that cancelled its requests (NSURLError -999), ended the run "offline"
+    /// before the pull that refreshes `base_updated_at`, and the next run got 409 again,
+    /// in a loop (BAB-147). An account change still cancels it (`handleAccountChange`).
+    private func startDebouncedSync() {
+        let id = UUID()
+        debouncedSyncs[id] = Task { [weak self] in
+            await self?.sync(trigger: .localChange)
+            self?.debouncedSyncs[id] = nil
+        }
+    }
+
+    /// Call once this account has just joined a couple (invite accepted on either side,
+    /// or the server reported it already paired), after the local stage is saved.
+    /// Syncs now instead of waiting for the debounced save trigger; that pending trigger
+    /// is cancelled, and a run already in progress just schedules one follow-up run.
+    func coupleDidPair() {
+        debounceTask?.cancel()
+        debounceTask = nil
+        let stage = DataPersistenceManager.shared.loadCoupleProfile().relationshipStage
+        CoupleSyncLog.event("paired signedIn=\(AuthService.shared.isSignedIn) stage=\(stage.rawValue)")
+        Task { await sync(trigger: .paired) }
     }
 
     /// Runs a full detect → push → pull cycle. Safe to call repeatedly: a call made
@@ -111,6 +188,9 @@ final class CoupleSyncEngine: ObservableObject {
     @discardableResult
     func sync(trigger: Trigger) async -> Bool {
         guard isEnabled else {
+            if trigger == .paired {
+                CoupleSyncLog.event("sync skipped trigger=paired: not signed in or not officialCouple")
+            }
             status = AuthService.shared.isSignedIn ? .idle : .signedOut
             forgetCoupleIfNoLongerTogether()
             return false
@@ -119,20 +199,44 @@ final class CoupleSyncEngine: ObservableObject {
             rerunRequested = true
             return false
         }
+        if trigger == .localChange, let notBefore = autoSyncNotBefore, Date() < notBefore {
+            if let last = lastEditTriggeredAttempt,
+               Date().timeIntervalSince(last) < Self.editAttemptWindow {
+                // A retry is scheduled and an edit already got its attempt in this window.
+                CoupleSyncLog.event("sync deferred trigger=localChange: waiting for scheduled retry")
+                return false
+            }
+            CoupleSyncLog.event("sync during backoff trigger=localChange: one edit attempt")
+        }
+        if trigger == .localChange { lastEditTriggeredAttempt = Date() }
 
         isRunning = true
         status = .syncing
         loadStateIfNeeded()
+        runEpoch = accountEpoch
         defer { isRunning = false }
 
         var succeeded = false
         repeat {
             rerunRequested = false
             succeeded = await runCycle()
-        } while rerunRequested && succeeded
+        } while rerunRequested && succeeded && isRunCurrent
 
+        guard isRunCurrent else {
+            // The account changed while this run was waiting on the network. Nothing it
+            // received was applied; the sync the account change asked for (swallowed
+            // because this run was still marked running) starts now for the new account.
+            CoupleSyncLog.event("sync superseded by account change trigger=\(trigger.rawValue)")
+            Task { [weak self] in await self?.sync(trigger: .accountChange) }
+            return false
+        }
+
+        CoupleSyncLog.event("sync end trigger=\(trigger.rawValue) ok=\(succeeded) status=\(Self.describe(status))")
         if succeeded {
-            consecutiveFailures = 0
+            consecutiveServerFailures = 0
+            consecutiveOfflineFailures = 0
+            autoSyncNotBefore = nil
+            cancelScheduledRetry()
             lastSyncedAt = Date()
             status = .idle
         } else if status == .notPaired {
@@ -173,9 +277,17 @@ final class CoupleSyncEngine: ObservableObject {
     }
 
     private func handleAccountChange() {
+        accountEpoch &+= 1
         debounceTask?.cancel()
-        retryTask?.cancel()
-        consecutiveFailures = 0
+        // A run for the previous account must not continue with the new one's data.
+        debouncedSyncs.values.forEach { $0.cancel() }
+        debouncedSyncs.removeAll()
+        cancelScheduledRetry()
+        consecutiveServerFailures = 0
+        consecutiveOfflineFailures = 0
+        lastEditTriggeredAttempt = nil
+        autoSyncNotBefore = nil
+        conflictStreaks.removeAll()
         stateScopeId = nil
         loadStateIfNeeded()
         Task { await sync(trigger: .accountChange) }
@@ -211,10 +323,12 @@ final class CoupleSyncEngine: ObservableObject {
             do {
                 try await handler.uploadPendingMedia()
             } catch {
+                CoupleSyncLog.event("media upload offline; cycle stopped before push")
                 status = .offline
                 return false
             }
         }
+        guard isRunCurrent else { return false }
 
         detectLocalChanges()
 
@@ -245,6 +359,7 @@ final class CoupleSyncEngine: ObservableObject {
         notifyApplied(changedResources)
 
         for task in tasks {
+            guard isRunCurrent else { return false }
             switch await task.perform(token: token) {
             case .ok: continue
             case .changed: notifyApplied([task.key])
@@ -257,6 +372,7 @@ final class CoupleSyncEngine: ObservableObject {
             }
         }
 
+        guard isRunCurrent else { return false }
         var downloadedResources = Set<String>()
         for handler in mediaHandlers where await handler.downloadPendingMedia() {
             if let key = (handler as? CoupleSyncCollection)?.key ?? (handler as? CoupleSyncDocument)?.key {
@@ -264,6 +380,7 @@ final class CoupleSyncEngine: ObservableObject {
             }
         }
         notifyApplied(downloadedResources)
+        guard isRunCurrent else { return false }
 
         // A document adopted from the server on first sync, or a pulled change that a
         // resource normalised locally, can leave new local differences; push them now.
@@ -365,13 +482,16 @@ final class CoupleSyncEngine: ObservableObject {
 
         let response: CovelaAPIClient.RawResponse
         do {
-            response = try await api.send(method: method, path: path, body: body, token: token)
+            response = try await request(method: method, path: path, body: body, token: token)
         } catch {
+            CoupleSyncLog.event("push \(entry.resource) \(method) offline")
             return .stop(.offline)
         }
+        CoupleSyncLog.event("push \(entry.resource) \(method) status=\(response.status) reason=\(response.failureReason ?? "-") attempt=\(entry.attempts + 1)")
 
         switch response.status {
         case 200..<300:
+            conflictStreaks["\(entry.resource)/\(entry.recordId)"] = nil
             state.removeOutboxEntry(entry.id)
             if let updatedAt = response.jsonObject()?["updated_at"] as? String {
                 state.serverUpdatedAt[entry.resource, default: [:]][entry.recordId] = updatedAt
@@ -389,9 +509,23 @@ final class CoupleSyncEngine: ObservableObject {
             return .stop(.notPaired)
         case 409:
             // The partner changed this record after the version we edited. Their newer
-            // version wins: drop our change and take theirs.
+            // version wins: drop our change and take theirs. (Policy unchanged pending
+            // the BAB-66 decision; the log says which fields were dropped, names only.)
+            let droppedFields = entry.body
+                .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?
+                .keys.sorted().joined(separator: ",") ?? "-"
+            CoupleSyncLog.event("push \(entry.resource) conflict: local change replaced by the server version fields=\(droppedFields)")
             state.removeOutboxEntry(entry.id)
-            return await refetch(entry, token: token)
+            let streakKey = "\(entry.resource)/\(entry.recordId)"
+            let streak = (conflictStreaks[streakKey] ?? 0) + 1
+            conflictStreaks[streakKey] = streak
+            let refetched = await refetch(entry, token: token)
+            if case .stop = refetched { return refetched }
+            if streak >= Self.maxConsecutiveConflicts {
+                CoupleSyncLog.event("push \(entry.resource) conflict \(streak)x in a row; backing off")
+                return .stop(.failed("Repeated conflict"))
+            }
+            return .ok
         case 401:
             return .stop(.signedOut)
         case 403:
@@ -415,7 +549,7 @@ final class CoupleSyncEngine: ObservableObject {
         let path = entry.operation == .write ? basePath : "\(basePath)/\(entry.recordId)"
         let response: CovelaAPIClient.RawResponse
         do {
-            response = try await api.send(method: "GET", path: path, token: token)
+            response = try await request(method: "GET", path: path, token: token)
         } catch {
             return .stop(.offline)
         }
@@ -428,6 +562,12 @@ final class CoupleSyncEngine: ObservableObject {
         if let collection = collections.first(where: { $0.key == entry.resource }) {
             apply([dto], to: collection, changed: &changed)
         } else if let document = documents.first(where: { $0.key == entry.resource }) {
+            // The refetched version is the new base. Without it, a run that stops before
+            // its pull (offline, cancelled) re-sends the stale base and gets 409 again.
+            if let updatedAt = dto["updated_at"] as? String {
+                state.serverUpdatedAt[document.key, default: [:]][CoupleSyncState.documentRecordId] = updatedAt
+            }
+            applyServerOwnedFields(dto, to: document)
             apply(dto, to: document)
         }
         notifyApplied(changed)
@@ -444,6 +584,20 @@ final class CoupleSyncEngine: ObservableObject {
             ?? documents.first(where: { $0.key == key })?.path
     }
 
+    /// Every engine request goes through here: a response that arrives after an account
+    /// change is thrown away before anything reads it.
+    private func request(
+        method: String,
+        path: String,
+        query: [URLQueryItem] = [],
+        body: [String: Any]? = nil,
+        token: String
+    ) async throws -> CovelaAPIClient.RawResponse {
+        let response = try await api.send(method: method, path: path, query: query, body: body, token: token)
+        guard isRunCurrent else { throw CancellationError() }
+        return response
+    }
+
     // MARK: - Pull
 
     private func pull(_ collection: CoupleSyncCollection, token: String, changed: inout Set<String>) async -> StepResult {
@@ -456,7 +610,7 @@ final class CoupleSyncEngine: ObservableObject {
 
             let response: CovelaAPIClient.RawResponse
             do {
-                response = try await api.send(method: "GET", path: collection.path, query: query, token: token)
+                response = try await request(method: "GET", path: collection.path, query: query, token: token)
             } catch {
                 return .stop(.offline)
             }
@@ -541,10 +695,12 @@ final class CoupleSyncEngine: ObservableObject {
     private func pull(_ document: CoupleSyncDocument, token: String, changed: inout Set<String>) async -> StepResult {
         let response: CovelaAPIClient.RawResponse
         do {
-            response = try await api.send(method: "GET", path: document.path, token: token)
+            response = try await request(method: "GET", path: document.path, token: token)
         } catch {
+            CoupleSyncLog.event("pull \(document.key) offline")
             return .stop(.offline)
         }
+        CoupleSyncLog.event("pull \(document.key) status=\(response.status) firstSync=\(state.snapshots[document.key]?[CoupleSyncState.documentRecordId] == nil)")
         switch response.status {
         case 200..<300: break
         case 401: return .stop(.signedOut)
@@ -553,6 +709,8 @@ final class CoupleSyncEngine: ObservableObject {
         default: return .stop(.failed("Server error \(response.status)"))
         }
         guard let dto = response.jsonObject() else { return .ok }
+
+        applyServerOwnedFields(dto, to: document)
 
         // Proof that this phone really belongs to a couple on the server. Only then may a
         // later "couple dissolved" answer clear the Cove (see ArchiveService).
@@ -599,6 +757,27 @@ final class CoupleSyncEngine: ObservableObject {
         state.snapshots[document.key, default: [:]][CoupleSyncState.documentRecordId] = snapshot
     }
 
+    /// Server-owned fields (the partner's profile entry) are applied on every successful
+    /// pull, outside snapshot change detection, so they can never trigger a push.
+    private func applyServerOwnedFields(_ dto: [String: Any], to document: CoupleSyncDocument) {
+        guard let owned = document as? CoupleSyncServerOwnedFields else { return }
+        isApplyingRemote = true
+        let changed = owned.applyServerOwnedFields(dto)
+        isApplyingRemote = false
+        if changed { notifyApplied([document.key]) }
+    }
+
+    private static func describe(_ status: Status) -> String {
+        switch status {
+        case .idle: return "idle"
+        case .syncing: return "syncing"
+        case .offline: return "offline"
+        case .notPaired: return "notPaired"
+        case .signedOut: return "signedOut"
+        case .failed(let message): return "failed(\(message))"
+        }
+    }
+
     private func notifyApplied(_ resources: Set<String>) {
         guard !resources.isEmpty else { return }
         NotificationCenter.default.post(
@@ -610,14 +789,76 @@ final class CoupleSyncEngine: ObservableObject {
 
     // MARK: - Retry
 
-    private func scheduleRetryIfNeeded() {
-        guard status == .offline || { if case .failed = status { return true } else { return false } }() else { return }
-        consecutiveFailures += 1
-        let delay = min(600, 15 * pow(2, Double(min(consecutiveFailures - 1, 6))))
+    /// Server errors (5xx, repeated 409): 15s, 30s, 60s … capped at 10 minutes, and
+    /// never stopped while the outbox has changes (PR #1 review r4712296247). At the
+    /// cap that is six requests an hour: cheap, and it recovers on its own.
+    static func retryDelay(afterFailures failures: Int) -> TimeInterval {
+        min(600, 15 * pow(2, Double(min(max(failures, 1) - 1, 6))))
+    }
+
+    /// Offline: 15s, 30s, 60s … capped at 5 minutes. Usually the network monitor
+    /// (`networkBecameAvailable`) starts the sync sooner.
+    static func offlineRetryDelay(afterFailures failures: Int) -> TimeInterval {
+        min(300, retryDelay(afterFailures: failures))
+    }
+
+    /// The device got a usable network path. If the last run failed for lack of
+    /// network, sync now instead of waiting for the timer. Ignored otherwise, and at
+    /// most once per 5 seconds (paths flap). iOS does not run this while suspended;
+    /// launch and foreground syncs cover that.
+    /// The app came back from the background: whether to sync now (the partner's
+    /// changes are expected to show then; there is no push on every setup). Not when
+    /// signed out or not a couple, not more than once per `foregroundMinimumGap`, and
+    /// while a retry is waiting (offline, server errors) only once per edit window,
+    /// like an edit, so app switches during an outage don't add requests.
+    func allowForegroundSync(now: Date = Date()) -> Bool {
+        guard isEnabled else { return false }
+        let gap = autoSyncNotBefore == nil ? Self.foregroundMinimumGap : Self.editAttemptWindow
+        if let last = lastForegroundSync, now.timeIntervalSince(last) < gap {
+            CoupleSyncLog.event("foreground sync skipped: last one \(Int(now.timeIntervalSince(last)))s ago")
+            return false
+        }
+        lastForegroundSync = now
+        return true
+    }
+
+    func networkBecameAvailable() {
+        guard status == .offline || consecutiveOfflineFailures > 0 else { return }
+        if let last = lastNetworkRestoredSync, Date().timeIntervalSince(last) < 5 { return }
+        lastNetworkRestoredSync = Date()
+        cancelScheduledRetry()
+        CoupleSyncLog.event("network restored; syncing now")
+        Task { await sync(trigger: .networkRestored) }
+    }
+
+    private func cancelScheduledRetry() {
         retryTask?.cancel()
+        retryTask = nil
+        scheduledRetryDelay = nil
+    }
+
+    private func scheduleRetryIfNeeded() {
+        let delay: TimeInterval
+        switch status {
+        case .offline:
+            consecutiveOfflineFailures += 1
+            delay = Self.offlineRetryDelay(afterFailures: consecutiveOfflineFailures)
+        case .failed:
+            consecutiveServerFailures += 1
+            consecutiveOfflineFailures = 0
+            delay = Self.retryDelay(afterFailures: consecutiveServerFailures)
+        default:
+            return
+        }
+        autoSyncNotBefore = Date().addingTimeInterval(delay)
+        CoupleSyncLog.event("retry scheduled in \(Int(delay))s serverFailures=\(consecutiveServerFailures) offlineFailures=\(consecutiveOfflineFailures)")
+        retryTask?.cancel()
+        scheduledRetryDelay = delay
         retryTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             guard !Task.isCancelled else { return }
+            self?.retryTask = nil
+            self?.scheduledRetryDelay = nil
             await self?.sync(trigger: .retry)
         }
     }

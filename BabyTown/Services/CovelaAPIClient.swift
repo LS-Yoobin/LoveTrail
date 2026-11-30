@@ -212,18 +212,22 @@ final class CovelaAPIClient {
             urlRequest.httpBody = bodyData
         }
 
-        let valueLengths = (body ?? [:]).mapValues { value -> Int in
-            (value as? String)?.count ?? -1
-        }
-        print("[CovelaAPIClient] \(method) \(url.absoluteString) bodyKeys=\(Array((body ?? [:]).keys)) valueLengths=\(valueLengths) bodyBytes=\(bodyData?.count ?? 0) authed=\(token != nil)")
+        #if DEBUG
+        // Path only (a query can carry media keys) and body key names, never values.
+        print("[CovelaAPIClient] \(method) \(url.path) bodyKeys=\(Array((body ?? [:]).keys).sorted()) bodyBytes=\(bodyData?.count ?? 0) authed=\(token != nil)")
+        #endif
 
         let (data, response) = try await session.data(for: urlRequest)
         guard let http = response as? HTTPURLResponse else {
             throw CovelaAPIError.invalidResponse
         }
 
-        let rawBody = String(data: data, encoding: .utf8) ?? "<non-utf8 body>"
-        print("[CovelaAPIClient] \(url.path) -> status=\(http.statusCode) body=\(rawBody)")
+        // BAB-82: never log the response body. Auth answers carry the session token and
+        // others carry names, emails and media keys; this used to print in Release too.
+        #if DEBUG
+        let reason = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["reason"] as? String
+        print("[CovelaAPIClient] \(url.path) -> status=\(http.statusCode) bytes=\(data.count) reason=\(reason ?? "-")")
+        #endif
 
         if (200..<300).contains(http.statusCode) {
             do {

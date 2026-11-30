@@ -890,6 +890,13 @@ struct CaptionEditorSheet: View {
         let trimmedPlace = PlaceNameFormatting.storedName(fromUserInput: editedPlaceName)
         let placeName = trimmedPlace.isEmpty ? nil : trimmedPlace
 
+        // Text first, photos second: the photo changes below can replace this memory's
+        // rows (a new photo is a new moment; a first memory gets a new id), and the
+        // photo sync finishes later (it loads from Photos). Saved first, the new caption
+        // and place are on the rows the photo changes copy from. Saved last, they landed
+        // on a row that was being removed and were lost (QA 2026-11-27, D-10).
+        onSave(firstMoment.id, captionText, placeName, editedLatitude, editedLongitude, isPlaceNameUserSet)
+
         let existingOrphanIds = Set(
             section.moments.filter { $0.assetIdentifier == nil }.map(\.id)
         )
@@ -904,7 +911,6 @@ struct CaptionEditorSheet: View {
         }
 
         onSyncMemoryPhotos?(photoGalleryVM.selectedAssetIds, photoGalleryVM.selectedOrphanMomentIds)
-        onSave(firstMoment.id, captionText, placeName, editedLatitude, editedLongitude, isPlaceNameUserSet)
         dismiss()
     }
 }

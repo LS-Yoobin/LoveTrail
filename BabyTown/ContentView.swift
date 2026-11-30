@@ -35,6 +35,8 @@ struct ContentView: View {
     @StateObject private var homeViewModel: HomeViewModel
     @StateObject private var firstMemoriesViewModel = FirstMemoriesViewModel()
     @Environment(\.scenePhase) private var scenePhase
+    /// Set when the app goes to the background; the next `.active` syncs.
+    @State private var wasInBackground = false
 
     private func resetAppToWelcome() {
         AudioManager.shared.setGardenActive(false)
@@ -70,6 +72,7 @@ struct ContentView: View {
         DataPersistenceManager.shared.saveCoupleProfile(profile)
         DataPersistenceManager.shared.clearPendingInviteState()
         DataPersistenceManager.shared.setOnboardingCompleted(true)
+        CoupleSyncEngine.shared.coupleDidPair()
         withAnimation(.easeInOut(duration: 0.4)) {
             screen = .home
         }
@@ -686,6 +689,12 @@ struct ContentView: View {
             await ArchiveService.shared.refreshFromServer()
             await CoupleSyncEngine.shared.sync(trigger: .launch)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .covelaAccountDidChange)) { _ in
+            // Onboarding picks made while signed in as someone else never carry over (BAB-128).
+            firstMemoriesViewModel.reset()
+            firstMetPhoto = nil
+            officialPhoto = nil
+        }
         .onReceive(NotificationCenter.default.publisher(for: .coveDidReset)) { _ in
             // The relationship ended (archive window over, or stepped out): back to Prelude.
             guard screen == .home || screen == .archivedCouple || screen == .loveGarden else { return }
@@ -696,19 +705,26 @@ struct ContentView: View {
         .onAppear {
             NotificationManager.shared.refresh()
         }
-        .onChange(of: scenePhase) { oldPhase, newPhase in
+        .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .background {
                 NotificationManager.shared.refresh()
+                wasInBackground = true
             }
-            if newPhase == .active, oldPhase == .background {
+            // Coming back passes through .inactive (background → inactive → active), so
+            // "the previous phase was .background" never held and nothing synced on
+            // return (QA 2026-11-27, D-9). Remember the trip to the background instead.
+            if newPhase == .active, wasInBackground {
+                wasInBackground = false
                 if ArchiveService.shared.endArchiveIfExpired(), screen == .archivedCouple {
                     withAnimation(.easeInOut(duration: 0.4)) {
                         screen = .prelude
                     }
                 }
-                Task {
-                    await ArchiveService.shared.refreshFromServer()
-                    await CoupleSyncEngine.shared.sync(trigger: .foreground)
+                if CoupleSyncEngine.shared.allowForegroundSync() {
+                    Task {
+                        await ArchiveService.shared.refreshFromServer()
+                        await CoupleSyncEngine.shared.sync(trigger: .foreground)
+                    }
                 }
             }
         }
