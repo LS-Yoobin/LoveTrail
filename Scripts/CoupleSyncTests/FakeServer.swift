@@ -23,6 +23,16 @@ final class FakeServer {
     var mood = ""
     var entries: [String: [String: Any]] = [:]   // user id → { nickname, avatar_path }
     var version = 0
+    /// Profile dates. `official_date` starts as the invite acceptance time, like the
+    /// backend (inviteService.js sets it on accept).
+    var firstMetDate: String?
+    var officialDate: String? = "2026-11-27T10:00:00.000Z"
+    /// `/couple/moments`, modelled on momentSyncService.js: POST upserts by id, a
+    /// `base_updated_at` older than the stored record answers 409 (even on create, if
+    /// the record exists), DELETE soft-deletes, GET ?since= returns tombstones.
+    var moments: [String: [String: Any]] = [:]
+    private var momentClock = 0
+    var foundingCreatedWithoutPhoto = 0
 
     /// Force every `/couple/profile` request to answer this status (e.g. 401, 403, 500).
     var forcedProfileStatus: Int?
@@ -56,6 +66,8 @@ final class FakeServer {
     }
     /// Status of every profile PATCH, per user.
     var patchStatuses: [(user: String, status: Int)] = []
+    /// Status of every `/couple/moments` write (POST or DELETE), per user and record.
+    var momentWrites: [(user: String, method: String, id: String, status: Int)] = []
 
     // Generic collection + document used for the "other resources" check.
     var items: [String: [String: Any]] = [:]
@@ -76,6 +88,11 @@ final class FakeServer {
         requests.append((user, method, path))
         let response = try route(method: method, path: path, query: query, body: body, user: user)
         if method == "PATCH", path == "couple/profile" { patchStatuses.append((user, response.status)) }
+        if method == "POST", path == "couple/moments" {
+            momentWrites.append((user, method, body?["id"] as? String ?? "", response.status))
+        } else if method == "DELETE", path.hasPrefix("couple/moments/") {
+            momentWrites.append((user, method, String(path.dropFirst("couple/moments/".count)), response.status))
+        }
         return response
     }
 
@@ -115,6 +132,8 @@ final class FakeServer {
             }
             note = body["note"] as? String ?? note
             mood = body["mood"] as? String ?? mood
+            if let value = body["first_met_date"] as? String { firstMetDate = value }
+            if let value = body["official_date"] as? String { officialDate = value }
             if let own = body["partner_profile"] as? [String: Any] {
                 var entry = entries[user] ?? [:]
                 if let nickname = own["nickname"] as? String { entry["nickname"] = nickname }
@@ -125,6 +144,51 @@ final class FakeServer {
             }
             version += 1
             return Self.json(200, ["updated_at": updatedAt])
+
+        case ("GET", "couple/moments"):
+            let since = query.first { $0.name == "since" }?.value ?? ""
+            let page = moments.values
+                .filter { ($0["updated_at"] as! String) > since }
+                .sorted { ($0["updated_at"] as! String) < ($1["updated_at"] as! String) }
+            var result: [String: Any] = ["items": page, "has_more": false]
+            if let last = page.last?["updated_at"] { result["next_since"] = last }
+            return Self.json(200, result)
+
+        case ("POST", "couple/moments"):
+            let body = body ?? [:]
+            guard let id = body["id"] as? String else { return Self.json(400, ["result": "FAIL", "reason": "invalid_id"]) }
+            if let existing = moments[id], let base = body["base_updated_at"] as? String,
+               (existing["updated_at"] as! String) > base {
+                return Self.json(409, ["result": "FAIL", "reason": "stale_write"])
+            }
+            if moments[id] == nil, ["When we first met", "When we became official"].contains(body["prompt"] as? String ?? ""),
+               body["media_path"] == nil {
+                foundingCreatedWithoutPhoto += 1
+            }
+            var record = moments[id] ?? ["id": id, "couple_profile_id": "couple-1"]
+            for key in ["media_type", "timestamp", "place_name", "caption", "is_locked", "unlock_at", "prompt", "coordinates", "media_path"] {
+                if let value = body[key] { record[key] = value }
+            }
+            if let path = record["media_path"] as? String { record["media_url"] = "https://media.test/\(path)" }
+            record.removeValue(forKey: "deleted_at")
+            record["updated_at"] = nextMomentStamp()
+            let created = moments[id] == nil
+            moments[id] = record
+            return Self.json(created ? 201 : 200, record)
+
+        case ("GET", _) where path.hasPrefix("couple/moments/"):
+            let id = String(path.dropFirst("couple/moments/".count))
+            guard let record = moments[id] else { return Self.json(404, ["result": "FAIL", "reason": "not_found"]) }
+            return Self.json(200, record)
+
+        case ("DELETE", _) where path.hasPrefix("couple/moments/"):
+            let id = String(path.dropFirst("couple/moments/".count))
+            guard var record = moments[id] else { return Self.json(404, ["result": "FAIL", "reason": "not_found"]) }
+            let stamp = nextMomentStamp()
+            record["deleted_at"] = stamp
+            record["updated_at"] = stamp
+            moments[id] = record
+            return Self.json(200, record)
 
         case ("GET", "couple/test-items"):
             itemVersion += 0
@@ -151,6 +215,11 @@ final class FakeServer {
         }
     }
 
+    private func nextMomentStamp() -> String {
+        momentClock += 1
+        return String(format: "2026-03-01T%02d:%02d:%02d.000Z", momentClock / 3600, (momentClock / 60) % 60, momentClock % 60)
+    }
+
     private func profileDTO() -> [String: Any] {
         let profiles: [[String: Any]] = members.sorted().filter { entries[$0] != nil }.map { member in
             var entry: [String: Any] = ["user_id": member.uppercased()]   // server ids are not lowercased
@@ -167,6 +236,8 @@ final class FakeServer {
         }
         return [
             "couple_profile_id": "couple-1",
+            "first_met_date": firstMetDate ?? NSNull(),
+            "official_date": officialDate ?? NSNull(),
             "note": note,
             "mood": mood,
             "updated_at": updatedAt,
