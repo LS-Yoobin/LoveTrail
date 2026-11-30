@@ -572,6 +572,9 @@ final class DataPersistenceManager {
         guard let image else {
             try? fileManager.removeItem(at: userAvatarURL)
             userDefaults.set(true, forKey: ownAvatarRemovalPendingKey)
+            // Remember which server photo this removes, so it can never delete a newer
+            // one set later on another phone (PR #1 review r4712217277).
+            CoupleProfileSyncResource.noteOwnAvatarRemoved()
             CoupleSyncEngine.shared.localDidChange()
             return
         }
@@ -580,6 +583,7 @@ final class DataPersistenceManager {
         guard let jpeg = image.jpegData(compressionQuality: 0.85) else { return }
         try? jpeg.write(to: userAvatarURL)
         userDefaults.removeObject(forKey: ownAvatarRemovalPendingKey)
+        CoupleProfileSyncResource.forgetOwnAvatarRemoval()
         CoupleSyncEngine.shared.localDidChange()
     }
 
@@ -1355,6 +1359,9 @@ final class DataPersistenceManager {
         userDefaults.removeObject(forKey: userEmailKey)
         userDefaults.removeObject(forKey: isPartnerAccountKey)
         userDefaults.removeObject(forKey: inviterNameKey)
+        // Reset is not "the user removed their photo": a removal still queued from
+        // before must not survive it and later clear a photo on the server.
+        userDefaults.removeObject(forKey: ownAvatarRemovalPendingKey)
         clearPendingInviteState()
         BackgroundMusicImporter.clearImportedSong()
         MomentVideoStore.shared.removeAll()

@@ -24,6 +24,36 @@ final class CoupleProfileSyncResource: CoupleSyncDocument, CoupleSyncServerOwned
     /// back while there is no local change to send, so a photo that is missing locally
     /// or still uploading is neither cleared nor re-sent on every sync (BAB-147).
     private static let ownAvatarServerKey = "avatar.me.server"
+    /// The server photo the user saw when they removed theirs (PR #1 review r4712217277).
+    /// A pending removal only ever removes *that* photo: once the server reports a
+    /// different one (set later on another phone), or nothing is recorded (data was
+    /// reset since), the removal is obsolete and is dropped instead of sent.
+    private static let ownAvatarRemovalTargetKey = "avatar.me.removal"
+    /// The same rejected photo is offered to the file server again after this long
+    /// (the backend may have been fixed); a changed photo is tried at once.
+    static var rejectedUploadRetryInterval: TimeInterval = 6 * 3600
+    /// Fingerprint of the photo the file server refused (or answered with a path that
+    /// can never be used) and when, so it isn't re-uploaded on every cycle.
+    private static let ownAvatarRejectedKey = "avatar.me.rejected"
+
+    /// Call when the user removes their own photo (`saveUserAvatar(nil)`).
+    static func noteOwnAvatarRemoved(registry: SyncMediaRegistry = .shared) {
+        // The server's photo as last pulled; if that pull predates this phone's own
+        // upload (first pairing pushes after its first pull), the uploaded one.
+        let server = registry.entry(for: ownAvatarServerKey)?.remotePath
+        let uploaded = registry.entry(for: ownAvatarKey)?.remotePath
+        let target = server.flatMap { $0.isEmpty ? nil : $0 } ?? uploaded ?? server
+        if let target {
+            registry.record(key: ownAvatarRemovalTargetKey, remotePath: target, fingerprint: nil)
+        } else {
+            registry.remove(key: ownAvatarRemovalTargetKey)
+        }
+    }
+
+    /// Call when the user picks a new photo: any earlier removal no longer applies.
+    static func forgetOwnAvatarRemoval(registry: SyncMediaRegistry = .shared) {
+        registry.remove(key: ownAvatarRemovalTargetKey)
+    }
 
     private let dpm: DataPersistenceManager
     private let registry: SyncMediaRegistry
@@ -105,11 +135,30 @@ final class CoupleProfileSyncResource: CoupleSyncDocument, CoupleSyncServerOwned
             return serverOwnAvatarPath
         }
         if dpm.isOwnAvatarRemovalPending {
+            guard let target = registry.entry(for: Self.ownAvatarRemovalTargetKey)?.remotePath else {
+                // Not tied to a server photo this phone knew about (data reset since the
+                // removal, or set by an older app version): it could delete a photo set
+                // later on another phone, so it is dropped. The photo stays.
+                dropOwnAvatarRemoval(reason: "no target")
+                return serverOwnAvatarPath
+            }
+            let server = registry.entry(for: Self.ownAvatarServerKey)?.remotePath
             // The server already reported no photo: nothing left to remove.
-            if registry.entry(for: Self.ownAvatarServerKey)?.remotePath == "" { return nil }
+            if server == "" { return nil }
+            if let server, server != target {
+                // A newer photo arrived from another phone after this removal.
+                dropOwnAvatarRemoval(reason: "server photo changed")
+                return serverOwnAvatarPath
+            }
             return ""
         }
         return serverOwnAvatarPath
+    }
+
+    private func dropOwnAvatarRemoval(reason: String) {
+        dpm.clearOwnAvatarRemovalPending()
+        registry.remove(key: Self.ownAvatarRemovalTargetKey)
+        CoupleSyncLog.event("profile own avatar removal dropped: \(reason)")
     }
 
     /// The server's valid avatar path for this user; `nil` when it has none, an
@@ -128,9 +177,16 @@ final class CoupleProfileSyncResource: CoupleSyncDocument, CoupleSyncServerOwned
             // Server has no photo for this user: a pending removal is done.
             if dpm.isOwnAvatarRemovalPending {
                 dpm.clearOwnAvatarRemovalPending()
+                registry.remove(key: Self.ownAvatarRemovalTargetKey)
                 CoupleSyncLog.event("profile own avatar removal confirmed")
             }
-        } else if !CovelaMediaPath.isValidRemoteMediaPath(raw) {
+        } else if dpm.isOwnAvatarRemovalPending,
+                  registry.entry(for: Self.ownAvatarRemovalTargetKey)?.remotePath != raw {
+            // The server now holds a photo other than the one removed here (another
+            // phone set it, or the target was lost in a reset): never send "" over it.
+            dropOwnAvatarRemoval(reason: "server photo changed")
+        }
+        if !raw.isEmpty, !CovelaMediaPath.isValidRemoteMediaPath(raw) {
             CoupleSyncLog.event("profile own avatar_path on server is invalid; not echoed")
         }
         if registry.entry(for: Self.ownAvatarServerKey)?.remotePath != raw {
