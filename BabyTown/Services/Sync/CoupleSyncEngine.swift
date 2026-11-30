@@ -463,6 +463,10 @@ final class CoupleSyncEngine: ObservableObject {
             .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
         if let base = state.serverUpdatedAt[entry.resource]?[entry.recordId] {
             body["base_updated_at"] = base
+        } else if entry.operation == .upsert,
+                  let firstBase = collections.first(where: { $0.key == entry.resource })?
+                    .baseForFirstWrite(recordId: entry.recordId) {
+            body["base_updated_at"] = firstBase
         }
 
         let method: String
@@ -495,6 +499,9 @@ final class CoupleSyncEngine: ObservableObject {
             state.removeOutboxEntry(entry.id)
             if let updatedAt = response.jsonObject()?["updated_at"] as? String {
                 state.serverUpdatedAt[entry.resource, default: [:]][entry.recordId] = updatedAt
+            }
+            if entry.operation == .upsert {
+                collections.first(where: { $0.key == entry.resource })?.didWrite(recordId: entry.recordId)
             }
             return .ok
         case 404 where entry.operation == .delete:

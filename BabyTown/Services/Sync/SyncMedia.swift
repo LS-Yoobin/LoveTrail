@@ -82,7 +82,11 @@ final class SyncMediaRegistry {
         guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
               let size = attributes[.size] as? NSNumber,
               let modified = attributes[.modificationDate] as? Date else { return nil }
-        return "\(size.int64Value)-\(Int64(modified.timeIntervalSince1970 * 1000))"
+        // The file name is part of the stamp: an entry belongs to a record, and a record's
+        // file can be replaced by a different file (a first memory gets a new local id on
+        // every edit). Size and time alone can match a different photo (QA 2026-11-27).
+        // Stamps saved before this change don't match once, are re-hashed, and updated.
+        return "\(url.lastPathComponent)|\(size.int64Value)-\(Int64(modified.timeIntervalSince1970 * 1000))"
     }
 
     func remove(key: String) {
