@@ -509,7 +509,12 @@ final class CoupleSyncEngine: ObservableObject {
             return .stop(.notPaired)
         case 409:
             // The partner changed this record after the version we edited. Their newer
-            // version wins: drop our change and take theirs.
+            // version wins: drop our change and take theirs. (Policy unchanged pending
+            // the BAB-66 decision; the log says which fields were dropped, names only.)
+            let droppedFields = entry.body
+                .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?
+                .keys.sorted().joined(separator: ",") ?? "-"
+            CoupleSyncLog.event("push \(entry.resource) conflict: local change replaced by the server version fields=\(droppedFields)")
             state.removeOutboxEntry(entry.id)
             let streakKey = "\(entry.resource)/\(entry.recordId)"
             let streak = (conflictStreaks[streakKey] ?? 0) + 1
