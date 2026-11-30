@@ -315,6 +315,17 @@ final class DataPersistenceManager {
     /// The active account's UserDefaults suite, for per-account sync bookkeeping.
     var currentScopeDefaults: UserDefaults { userDefaults }
 
+    /// Read-modify-write of `moments.json` for screens that don't own HomeViewModel
+    /// (sticker pickers, pet gallery, pet room). Always use this instead of
+    /// `loadMoments()` + `saveMoments(_:)` outside HomeViewModel: it tells HomeViewModel
+    /// to reload before it can save a stale copy over this change.
+    func updateMoments(_ change: (inout [Moment]) -> Void) {
+        var moments = loadMoments()
+        change(&moments)
+        saveMoments(moments)
+        NotificationCenter.default.post(name: .momentsFileDidChange, object: nil)
+    }
+
     func saveMoments(_ moments: [Moment]) {
         guard let data = try? encoder.encode(moments) else { return }
         try? data.write(to: momentsFileURL)

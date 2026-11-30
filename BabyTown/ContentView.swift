@@ -689,6 +689,12 @@ struct ContentView: View {
             await ArchiveService.shared.refreshFromServer()
             await CoupleSyncEngine.shared.sync(trigger: .launch)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .covelaAccountDidChange)) { _ in
+            // Onboarding picks made while signed in as someone else never carry over (BAB-128).
+            firstMemoriesViewModel.reset()
+            firstMetPhoto = nil
+            officialPhoto = nil
+        }
         .onReceive(NotificationCenter.default.publisher(for: .coveDidReset)) { _ in
             // The relationship ended (archive window over, or stepped out): back to Prelude.
             guard screen == .home || screen == .archivedCouple || screen == .loveGarden else { return }

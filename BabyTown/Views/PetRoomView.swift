@@ -823,19 +823,19 @@ struct PetRoomView: View {
                 }
             },
             onUpdateMoments: { updatedMoments in
-                var allMoments = DataPersistenceManager.shared.loadMoments()
-                for moment in updatedMoments {
-                    if let index = allMoments.firstIndex(where: { $0.id == moment.id }) {
-                        allMoments[index] = moment
+                DataPersistenceManager.shared.updateMoments { allMoments in
+                    for moment in updatedMoments {
+                        if let index = allMoments.firstIndex(where: { $0.id == moment.id }) {
+                            allMoments[index] = moment
+                        }
                     }
                 }
-                DataPersistenceManager.shared.saveMoments(allMoments)
                 refreshRoomLayout()
             },
             onDeleteMoment: { moment in
-                var allMoments = DataPersistenceManager.shared.loadMoments()
-                allMoments.removeAll { $0.id == moment.id }
-                DataPersistenceManager.shared.saveMoments(allMoments)
+                DataPersistenceManager.shared.updateMoments { allMoments in
+                    allMoments.removeAll { $0.id == moment.id }
+                }
                 refreshRoomLayout()
             }
         )
