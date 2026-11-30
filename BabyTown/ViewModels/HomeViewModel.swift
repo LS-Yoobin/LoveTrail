@@ -840,7 +840,15 @@ final class HomeViewModel: ObservableObject {
         moments.removeAll { momentIdsToRemove.contains($0.id) }
     }
     
-    func addPhotosToMemory(section: DaySection, images: [UIImage]) {
+    /// `section` as it is now. Editors hold the section they opened with; text saved
+    /// since then (caption, place) must be what new photo rows copy, not the old text.
+    private func current(_ section: DaySection) -> DaySection {
+        let latest = section.moments.map { old in moments.first { $0.id == old.id } ?? old }
+        return DaySection(date: section.date, placeName: latest.first?.placeName ?? section.placeName, moments: latest)
+    }
+
+    func addPhotosToMemory(section staleSection: DaySection, images: [UIImage]) {
+        let section = current(staleSection)
         guard let firstMoment = section.moments.first else { return }
 
         if Self.isFoundingMoment(firstMoment),
@@ -881,10 +889,11 @@ final class HomeViewModel: ObservableObject {
     }
 
     func syncMemoryPhotos(
-        section: DaySection,
+        section staleSection: DaySection,
         selectedAssetIds: Set<String>,
         selectedOrphanMomentIds: Set<UUID>
     ) async {
+        let section = current(staleSection)
         guard let firstMoment = section.moments.first else { return }
 
         if Self.isFoundingMoment(firstMoment), let promptText = firstMoment.promptText {
@@ -910,9 +919,16 @@ final class HomeViewModel: ObservableObject {
         if !idsToRemove.isEmpty {
             moments.removeAll { idsToRemove.contains($0.id) }
         }
+        let memoryCaption = firstMoment.caption
+        // Typed in this edit (the editor saved it before the photo changes) vs. as opened.
+        let captionEdited = memoryCaption != staleSection.moments.first?.caption
+        let keptIds = Set(section.moments.map(\.id)).subtracting(idsToRemove)
 
         let assetIdsToAdd = selectedAssetIds.subtracting(existingAssetIds)
-        guard !assetIdsToAdd.isEmpty else { return }
+        guard !assetIdsToAdd.isEmpty else {
+            carryCaption(memoryCaption, toEarliestOf: keptIds, replacing: captionEdited)
+            return
+        }
 
         var assets: [PHAsset] = []
         for id in assetIdsToAdd {
@@ -937,6 +953,24 @@ final class HomeViewModel: ObservableObject {
             return copy
         }
         addMoments(enriched)
+        carryCaption(memoryCaption, toEarliestOf: keptIds.union(enriched.map(\.id)), replacing: captionEdited)
+    }
+
+    /// A memory card shows its earliest photo's caption. When editing its photos made a
+    /// different photo the earliest (the captioned one was replaced), the caption moves
+    /// there too, so it doesn't vanish from the card (QA 2026-11-27, D-10).
+    /// - `replacing`: the user typed this caption in the same edit, so it is the memory's
+    ///   caption now. Otherwise only an empty caption is filled; a caption a photo already
+    ///   has is never overwritten.
+    private func carryCaption(_ caption: String?, toEarliestOf ids: Set<UUID>, replacing: Bool) {
+        guard let caption, !caption.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let earliest = moments.filter({ ids.contains($0.id) }).min(by: { $0.dateTaken < $1.dateTaken }),
+              earliest.caption != caption,
+              replacing || earliest.caption?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
+              let index = moments.firstIndex(where: { $0.id == earliest.id }) else { return }
+        var updated = moments
+        updated[index].caption = caption
+        moments = updated
     }
 
     private func syncFoundingMemoryPhotos(
