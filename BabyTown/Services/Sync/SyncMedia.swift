@@ -132,19 +132,26 @@ enum SyncMediaTransfer {
     /// Only "couldn't reach the server" stops a sync run (`offline`). Anything the
     /// server refused is `rejected`, so the resource skips that file and moves on.
     private static func run(_ upload: () async throws -> String) async throws -> String {
+        let scope = DataPersistenceManager.shared.activeScopeId
         do {
             // The file server answers `/public/...`; the API stores `public/...`. Use the
             // API's form so a record's path matches what comes back on the next pull.
             let path = try await upload()
+            // The account changed during the upload (BAB-128): the result belongs to the
+            // previous account and must not be recorded in the new one's registry.
+            guard DataPersistenceManager.shared.activeScopeId == scope else { throw TransferError.offline }
             // Never let a device path become a record's media key (BAB-147: the
             // backend accepts `file://` values as they are).
             if CovelaMediaPath.looksLikeLocalFilePath(path) {
                 throw CovelaMediaUploadError.invalidResponse
             }
             return CovelaMediaPath.normalizePermanentPath(path) ?? path
+        } catch TransferError.offline {
+            throw TransferError.offline
         } catch CovelaMediaUploadError.network, CovelaMediaUploadError.notSignedIn {
             throw TransferError.offline
-        } catch let CovelaMediaUploadError.httpError(status, _) where status >= 500 {
+        } catch let CovelaMediaUploadError.httpError(status, _) where status >= 500 || status == 408 || status == 429 {
+            // Server trouble or "slow down": try again later, it isn't about this file.
             throw TransferError.offline
         } catch {
             throw TransferError.rejected

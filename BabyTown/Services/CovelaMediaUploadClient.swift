@@ -136,7 +136,8 @@ final class CovelaMediaUploadClient {
 
         guard (200...299).contains(http.statusCode) else {
             let message = String(data: responseData, encoding: .utf8) ?? "Upload failed."
-            if (400..<500).contains(http.statusCode) {
+            // 408 / 429 are "try again later", not a refusal of this file.
+            if (400..<500).contains(http.statusCode), http.statusCode != 408, http.statusCode != 429 {
                 throw CovelaMediaUploadError.rejected(message)
             }
             throw CovelaMediaUploadError.httpError(http.statusCode, message)

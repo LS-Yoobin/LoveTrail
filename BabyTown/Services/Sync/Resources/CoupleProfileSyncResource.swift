@@ -270,23 +270,46 @@ final class CoupleProfileSyncResource: CoupleSyncDocument, CoupleSyncServerOwned
         let fingerprint = SyncMediaRegistry.fingerprint(of: data)
         if let existing = registry.remotePath(for: Self.ownAvatarKey, fingerprint: fingerprint),
            CovelaMediaPath.isValidRemoteMediaPath(existing) { return }
+        if wasRecentlyRejected(fingerprint) { return }
         do {
             let path = try await SyncMediaTransfer.uploadJPEG(data, filename: "avatar.jpg")
             // Only a permanent server key may become `avatar_path`. Anything else is
             // not recorded, so the PATCH keeps the server's current photo.
             guard CovelaMediaPath.isValidRemoteMediaPath(path) else {
                 CoupleSyncLog.event("profile own avatar upload returned an invalid path; not used")
+                recordRejected(fingerprint)
                 return
             }
             registry.record(key: Self.ownAvatarKey, remotePath: path, fingerprint: fingerprint)
+            registry.remove(key: Self.ownAvatarRejectedKey)
             CoupleSyncLog.event("profile own avatar uploaded")
         } catch SyncMediaTransfer.TransferError.rejected {
+            // A permanent refusal (400, 413 …): remembered for this photo, so the same
+            // bytes aren't re-sent on every cycle (PR #1 review r4712319598).
             CoupleSyncLog.event("profile own avatar upload rejected; server photo kept")
+            recordRejected(fingerprint)
             return
         } catch {
             CoupleSyncLog.event("profile own avatar upload offline; cycle stops before PATCH")
             throw error
         }
+    }
+
+    private func wasRecentlyRejected(_ fingerprint: String) -> Bool {
+        guard let rejected = registry.entry(for: Self.ownAvatarRejectedKey),
+              rejected.fingerprint == fingerprint,
+              let at = rejected.fileStamp.flatMap(TimeInterval.init) else { return false }
+        return Date().timeIntervalSince1970 - at < Self.rejectedUploadRetryInterval
+    }
+
+    /// `fileStamp` holds the time of the refusal for this entry.
+    private func recordRejected(_ fingerprint: String) {
+        registry.record(
+            key: Self.ownAvatarRejectedKey,
+            remotePath: "",
+            fingerprint: fingerprint,
+            fileStamp: String(Date().timeIntervalSince1970)
+        )
     }
 
     func downloadPendingMedia() async -> Bool {
