@@ -8,3 +8,5 @@ struct Moment {
 enum PlaceNameFormatting {
     static func displayName(raw: String?, isUserSet: Bool) -> String? { raw }
 }
+// Only what SpecialDate.migrateBirthdayEntries touches.
+struct CoupleProfile { var specialDates: [SpecialDate] = [] }

@@ -39,10 +39,11 @@ struct SpecialDate: Codable, Identifiable, Equatable {
 }
 
 extension SpecialDate {
-    /// Calendar used for home timeline ordering (matches `DaySection` grouping).
+    /// Calendar used for home timeline ordering: the phone's own time zone, like
+    /// `DaySection` grouping, so photos and special dates share day boundaries.
     static var homeTimelineCalendar: Calendar {
         var calendar = Calendar.current
-        calendar.timeZone = TimeZone(identifier: "America/Los_Angeles") ?? .current
+        calendar.timeZone = .autoupdatingCurrent
         return calendar
     }
 
@@ -109,12 +110,32 @@ extension SpecialDate {
         return changed
     }
 
+    /// The instant stored for a birthday: the day `date` falls on in the phone's time zone.
+    ///
+    /// It is stored as Los Angeles midnight of that day, as it always was, because yearly
+    /// reminders (`NotificationManager`) read the month and day in LA time: local midnight
+    /// east of LA is still the day before there, and the reminder would come a day early.
+    /// LA midnight shows as the same day everywhere except west of LA (Hawaii), where
+    /// local midnight is, in turn, the same day in LA.
     static func normalizedTimelineDay(_ date: Date) -> Date {
-        homeTimelineCalendar.startOfDay(for: date)
+        let local = homeTimelineCalendar
+        var pacific = Calendar(identifier: .gregorian)
+        pacific.timeZone = TimeZone(identifier: "America/Los_Angeles") ?? .current
+        var gregorian = Calendar(identifier: .gregorian)
+        gregorian.timeZone = local.timeZone
+        let day = gregorian.dateComponents([.era, .year, .month, .day], from: date)
+        guard let stored = pacific.date(from: day), local.isDate(stored, inSameDayAs: date) else {
+            return local.startOfDay(for: date)
+        }
+        return stored
     }
 
-    static func localUserBirthday(title: String, date: Date) -> SpecialDate {
-        SpecialDate(id: localUserBirthdayID, title: title, date: normalizedTimelineDay(date))
+    /// `existing` is the birthday being replaced. Settings saves the birthday every time
+    /// it closes; if the date wasn't edited it is kept as stored, so opening Settings
+    /// while travelling can't move it to another day.
+    static func localUserBirthday(title: String, date: Date, replacing existing: SpecialDate? = nil) -> SpecialDate {
+        let day = existing?.date == date ? date : normalizedTimelineDay(date)
+        return SpecialDate(id: localUserBirthdayID, title: title, date: day)
     }
 
     static func localPartnerBirthday(title: String, date: Date) -> SpecialDate {
