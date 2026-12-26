@@ -5,10 +5,13 @@ import Foundation
 
 var failures = 0
 func check(_ c: Bool, _ m: String, line: Int = #line) { if !c { failures += 1; print("    FAIL (line \(line)): \(m)") } }
+/// Where earlier versions kept the selected plan, for every account on the phone.
+let sharedSelectionKey = "plannerLastSelectedPlanID"
 func test(_ name: String, _ body: () -> Void) {
     try? FileManager.default.removeItem(at: TestEnv.root)
     TestEnv.defaults = [:]
     TestEnv.userId = nil
+    UserDefaults.standard.removeObject(forKey: sharedSelectionKey)
     let before = failures
     body()
     print(failures == before ? "PASS  \(name)" : "FAIL  \(name)")
@@ -78,6 +81,54 @@ test("D5 unreadable legacy file: nothing offered, nothing moved") {
     check(legacyExists, "file kept")
 }
 
+// PR #1 review r4851359105: the selected plan is remembered per account.
+
+test("D6 selection doesn't cross accounts and is restored on switching back") {
+    let a1 = plan("A1"), a2 = plan("A2"), b1 = plan("B1")
+    TestEnv.userId = "acct-a"
+    store.createPlan(a1); store.createPlan(a2)
+    store.setLastSelectedPlanID(a1.id)
+    TestEnv.userId = "acct-b"
+    check(store.lastSelectedPlanID == nil, "B sees no selection")
+    store.createPlan(b1)
+    store.setLastSelectedPlanID(b1.id)
+    TestEnv.userId = nil
+    check(store.lastSelectedPlanID == nil, "signed out sees no selection")
+    TestEnv.userId = "acct-a"
+    check(store.lastSelectedPlanID == a1.id, "A's selection restored")
+    TestEnv.userId = "acct-b"
+    check(store.lastSelectedPlanID == b1.id, "B's selection restored")
+}
+
+test("D7 deleting the selected plan clears only this account's selection") {
+    let a1 = plan("A1"), b1 = plan("B1")
+    TestEnv.userId = "acct-a"; store.createPlan(a1); store.setLastSelectedPlanID(a1.id)
+    TestEnv.userId = "acct-b"; store.createPlan(b1); store.setLastSelectedPlanID(b1.id)
+    store.deletePlan(id: b1.id)
+    check(store.lastSelectedPlanID == nil, "B's cleared")
+    TestEnv.userId = "acct-a"
+    check(store.lastSelectedPlanID == a1.id, "A's kept")
+    store.deletePlan(id: a1.id)
+    check(store.lastSelectedPlanID == nil, "A's cleared")
+}
+
+test("D8 selection saved by an earlier version: used only by the account that has that plan, also after importing it") {
+    let old = plan("Old"), mine = plan("Mine")
+    writeLegacy([old])
+    UserDefaults.standard.set(old.id.uuidString, forKey: sharedSelectionKey)
+    TestEnv.userId = "acct-b"
+    check(store.lastSelectedPlanID == nil, "B doesn't have it")
+    TestEnv.userId = "acct-a"
+    check(store.lastSelectedPlanID == nil, "not before the plans are brought over")
+    store.importLegacyPlans()
+    check(store.lastSelectedPlanID == old.id, "A keeps its earlier selection")
+    store.createPlan(mine); store.setLastSelectedPlanID(mine.id)
+    check(store.lastSelectedPlanID == mine.id, "a new choice replaces it")
+    store.deletePlan(id: mine.id); store.deletePlan(id: old.id)
+    check(store.lastSelectedPlanID == nil, "a deleted plan is never selected")
+}
+
+UserDefaults.standard.removeObject(forKey: sharedSelectionKey)
 try? FileManager.default.removeItem(at: TestEnv.root)
 print(failures == 0 ? "\nALL PASSED" : "\n\(failures) CHECK(S) FAILED")
 exit(failures == 0 ? 0 : 1)

@@ -27,16 +27,23 @@ final class DatePlanStore {
 
     // MARK: - Last Selected
 
+    /// Per account, like the plans themselves (PR #1 review r4851359105).
+    private var defaults: UserDefaults { DataPersistenceManager.shared.currentScopeDefaults }
+
     var lastSelectedPlanID: UUID? {
-        guard let str = UserDefaults.standard.string(forKey: lastSelectedKey) else { return nil }
-        return UUID(uuidString: str)
+        if let own = defaults.string(forKey: lastSelectedKey) { return UUID(uuidString: own) }
+        // Earlier versions kept one selection for every account on the phone. It is this
+        // account's only if this account has that plan.
+        guard let shared = UserDefaults.standard.string(forKey: lastSelectedKey).flatMap(UUID.init(uuidString:)),
+              allPlans().contains(where: { $0.id == shared }) else { return nil }
+        return shared
     }
 
     func setLastSelectedPlanID(_ id: UUID?) {
         if let id {
-            UserDefaults.standard.set(id.uuidString, forKey: lastSelectedKey)
+            defaults.set(id.uuidString, forKey: lastSelectedKey)
         } else {
-            UserDefaults.standard.removeObject(forKey: lastSelectedKey)
+            defaults.removeObject(forKey: lastSelectedKey)
         }
     }
 
