@@ -24,6 +24,8 @@ final class FakeServer {
     var entries: [String: [String: Any]] = [:]   // user id → { nickname, avatar_path }
     var version = 0
 
+    /// Leave `nickname` out of every partner entry (a backend that doesn't report it).
+    var omitsNicknames = false
     /// Force every `/couple/profile` request to answer this status (e.g. 401, 403, 500).
     var forcedProfileStatus: Int?
     /// Answer the next N PATCHes with 500.
@@ -155,7 +157,8 @@ final class FakeServer {
         let profiles: [[String: Any]] = members.sorted().filter { entries[$0] != nil }.map { member in
             var entry: [String: Any] = ["user_id": member.uppercased()]   // server ids are not lowercased
             let stored = entries[member] ?? [:]
-            entry["nickname"] = stored["nickname"] ?? NSNull()
+            // Always a string on the real backend ("" when never set or cleared).
+            if !omitsNicknames { entry["nickname"] = stored["nickname"] ?? "" }
             if let path = stored["avatar_path"] as? String {
                 entry["avatar_path"] = path
                 entry["avatar_url"] = "https://media.test/\(path)"

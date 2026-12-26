@@ -833,6 +833,78 @@ await test("P3 removal then a new photo on the same phone: the new photo wins, n
     check(b.partnerAvatar == photoA2, "partner sees the new photo")
 }
 
+// MARK: - Partner nickname cleared (PR #1 review r4851359102)
+
+/// The nickname as another client of `user` left it on the server.
+func serverNicknameSet(_ user: String, _ nickname: String) {
+    FakeServer.shared.entries[user]?["nickname"] = nickname
+    FakeServer.shared.version += 1
+}
+
+await test("K1 partner's nickname cleared on the server (empty or only spaces): the old one is dropped, UI told once") {
+    for blank in ["", "   ", "\n\t "] {
+        let (a, b) = await pair()
+        await b.sync()
+        check(b.partnerNickname == "Ari", "precondition")
+        serverNicknameSet(a.id, blank)
+        let notified = b.notifiedProfile
+        await b.sync()
+        check(b.partnerNickname == nil, "still shows \(b.partnerNickname ?? "nil") after \(blank.debugDescription)")
+        let once = b.notifiedProfile
+        check(once > notified, "UI notified")
+        for _ in 0..<3 { await b.sync() }
+        check(b.notifiedProfile == once, "no repeat notifications")
+        a.device.userNickname = "Ari again"
+        await a.sync(); await b.sync()
+        check(b.partnerNickname == "Ari again", "a new nickname arrives afterwards")
+        FakeServer.shared = FakeServer()
+    }
+}
+
+await test("K2 server answer without the nickname field: the stored nickname is kept") {
+    let (_, b) = await pair()
+    await b.sync()
+    FakeServer.shared.omitsNicknames = true
+    FakeServer.shared.version += 1
+    for _ in 0..<2 { await b.sync() }
+    check(b.partnerNickname == "Ari", "kept: \(b.partnerNickname ?? "nil")")
+}
+
+await test("K3 phone without the user's nickname (reinstall): the server's is never blanked, partner keeps it, no repeat PATCH") {
+    let (a, b) = await pair(aAvatar: photoA1)
+    await b.sync()
+    FakeServer.shared.note = "shared note"; FakeServer.shared.version += 1
+    // Same account, fresh install: no nickname, photo or sync state.
+    let fresh = Phone("a", nickname: nil)
+    check(fresh.id == a.id, "same account")
+    Device.current = fresh.device
+    fresh.engine.resetLocalState()
+    for _ in 0..<3 { await fresh.sync(); await b.sync() }
+    fresh.device.profile.profileNote = "edited after reinstall"
+    for _ in 0..<3 { await fresh.sync(); await b.sync() }
+    check(FakeServer.shared.note == "edited after reinstall", "other edits still go out")
+    check(FakeServer.shared.entries[a.id]?["nickname"] as? String == "Ari", "server nickname: \(FakeServer.shared.entries[a.id]?["nickname"] ?? "nil")")
+    check(b.partnerNickname == "Ari", "partner still sees it: \(b.partnerNickname ?? "nil")")
+    let patches = FakeServer.shared.count("PATCH", "couple/profile", user: a.id)
+    for _ in 0..<3 { await fresh.sync() }
+    check(FakeServer.shared.count("PATCH", "couple/profile", user: a.id) == patches, "no repeat PATCH")
+    fresh.device.userNickname = "Ari new"
+    await fresh.sync(); await b.sync()
+    check(b.partnerNickname == "Ari new", "a nickname set after reinstall is sent")
+}
+
+await test("K4 nickname changed offline: delivered after reconnecting; the last one wins") {
+    let (a, b) = await pair()
+    await b.sync()
+    FakeServer.shared.offlineAll = true
+    a.device.userNickname = "Offline 1"; await a.sync()
+    a.device.userNickname = "Offline 2"; await a.sync()
+    check(a.engine.status == .offline, "offline")
+    FakeServer.shared.offlineAll = false
+    await a.sync(); await b.sync()
+    check(b.partnerNickname == "Offline 2", "B sees \(b.partnerNickname ?? "nil")")
+}
+
 /// BAB-128: a run that is already talking to the server when the account changes
 /// (launch / foreground / retry, not just the debounced one) must not write the old
 /// couple's data into the new account's storage or sync state.

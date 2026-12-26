@@ -89,6 +89,7 @@ final class DataPersistenceManager {
         guard !trimmed.isEmpty else { return }
         d.syncedPartnerNickname = trimmed
     }
+    func clearSyncedPartnerNickname() { d.syncedPartnerNickname = nil }
     func loadSyncedPartnerNickname() -> String? { d.syncedPartnerNickname }
 
     func saveOtherPartnerAvatarData(_ data: Data) { d.syncedPartnerAvatar = data }

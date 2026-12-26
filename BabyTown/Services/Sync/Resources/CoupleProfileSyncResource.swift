@@ -55,6 +55,11 @@ final class CoupleProfileSyncResource: CoupleSyncDocument, CoupleSyncServerOwned
         registry.remove(key: ownAvatarRemovalTargetKey)
     }
 
+    /// This account's own photo has been uploaded from this phone at least once.
+    static func hasUploadedOwnAvatar(registry: SyncMediaRegistry = .shared) -> Bool {
+        registry.entry(for: ownAvatarKey) != nil
+    }
+
     private let dpm: DataPersistenceManager
     private let registry: SyncMediaRegistry
     /// Signed URL from the latest pull (short-lived, so not persisted).
@@ -69,15 +74,21 @@ final class CoupleProfileSyncResource: CoupleSyncDocument, CoupleSyncServerOwned
         AuthService.shared.currentUser?.id.lowercased()
     }
 
-    private var ownNickname: String {
-        dpm.loadUserNickname() ?? dpm.loadCoupleProfile().displayName ?? ""
+    /// `nil` when this phone has no nickname for the user (reinstall, or signing in to an
+    /// account that is already paired). That is not the user clearing it.
+    private var ownNickname: String? {
+        let name = dpm.loadUserNickname() ?? dpm.loadCoupleProfile().displayName ?? ""
+        return name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : name
     }
 
     // MARK: Document
 
     func localBody() -> [String: Any]? {
         let profile = dpm.loadCoupleProfile()
-        var own: [String: Any] = ["nickname": ownNickname]
+        var own: [String: Any] = [:]
+        // Left out when missing here: the server then keeps the current one. Sending ""
+        // would clear it, and the partner would lose the name (PR #1 review r4851359102).
+        if let ownNickname { own["nickname"] = ownNickname }
         if let avatar = ownAvatarBodyValue() {
             own["avatar_path"] = avatar
         }
@@ -90,7 +101,9 @@ final class CoupleProfileSyncResource: CoupleSyncDocument, CoupleSyncServerOwned
 
     func comparableBody(fromServer dto: [String: Any]) -> [String: Any] {
         let own = partnerEntry(in: dto, own: true)
-        var ownBody: [String: Any] = ["nickname": own?["nickname"] as? String ?? ""]
+        var ownBody: [String: Any] = [:]
+        // Same keys `localBody()` sends, so a missing nickname never reads as an edit.
+        if ownNickname != nil { ownBody["nickname"] = own?["nickname"] as? String ?? "" }
         // Same form `localBody()` produces: a valid path, else no key. An empty or
         // invalid server value has no key here, so it never reads as a local edit.
         if let path = own?["avatar_path"] as? String, CovelaMediaPath.isValidRemoteMediaPath(path) {
@@ -211,10 +224,16 @@ final class CoupleProfileSyncResource: CoupleSyncDocument, CoupleSyncServerOwned
         }
         var changed = false
 
-        let nickname = (partner["nickname"] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !nickname.isEmpty, nickname != dpm.loadSyncedPartnerNickname() {
-            dpm.saveSyncedPartnerNickname(nickname)
+        // Blank means the partner has no nickname (any more): drop the stored one, so the
+        // name from the invite shows instead of an outdated one. No value at all says
+        // nothing about it: keep what is stored (PR #1 review r4851359102).
+        if let nickname = (partner["nickname"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           nickname != dpm.loadSyncedPartnerNickname() ?? "" {
+            if nickname.isEmpty {
+                dpm.clearSyncedPartnerNickname()
+            } else {
+                dpm.saveSyncedPartnerNickname(nickname)
+            }
             changed = true
         }
 

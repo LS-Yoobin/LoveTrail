@@ -582,6 +582,7 @@ final class DataPersistenceManager {
     func saveUserAvatar(_ image: UIImage?) {
         guard let image else {
             try? fileManager.removeItem(at: userAvatarURL)
+            try? fileManager.removeItem(at: partnerAvatarURL)
             userDefaults.set(true, forKey: ownAvatarRemovalPendingKey)
             // Remember which server photo this removes, so it can never delete a newer
             // one set later on another phone (PR #1 review r4712217277).
@@ -592,7 +593,10 @@ final class DataPersistenceManager {
         // An image that can't be encoded leaves the current photo as it is; it is not
         // a removal.
         guard let jpeg = image.jpegData(compressionQuality: 0.85) else { return }
-        try? jpeg.write(to: userAvatarURL)
+        guard (try? jpeg.write(to: userAvatarURL, options: .atomic)) != nil else { return }
+        // Replaces an onboarding photo an earlier version left in the partner-photo file
+        // (see `migrateOwnAvatarIfNeeded`); it must not come back later.
+        try? fileManager.removeItem(at: partnerAvatarURL)
         userDefaults.removeObject(forKey: ownAvatarRemovalPendingKey)
         CoupleProfileSyncResource.forgetOwnAvatarRemoval()
         CoupleSyncEngine.shared.localDidChange()
@@ -647,10 +651,12 @@ final class DataPersistenceManager {
         return loadPartnerEmail() != nil && loadUserEmail() == nil
     }
 
+    /// The invited partner picked their own photo during onboarding. It is this user's
+    /// photo, so it goes where everyone's own photo lives and where couple sync reads it.
+    /// (It used to go to the partner-photo file and wait for `migrateOwnAvatarIfNeeded()`,
+    /// which had already run at launch, so it never synced: PR #1 review r4851359098.)
     func savePartnerProfilePhoto(_ image: UIImage) {
-        guard let jpeg = image.jpegData(compressionQuality: 0.85) else { return }
-        try? jpeg.write(to: partnerAvatarURL)
-        CoupleSyncEngine.shared.localDidChange()
+        saveUserAvatar(image)
     }
 
     func loadPartnerProfilePhoto() -> UIImage? {
@@ -702,18 +708,36 @@ final class DataPersistenceManager {
         loadSyncedPartnerNickname() ?? loadInviterName()
     }
 
-    private let ownAvatarMigratedKey = "ownAvatarMigratedToUserFile"
-
-    /// One-time: invited partner accounts used to keep their own photo in the
-    /// partner-photo file. Move it to the user-avatar file, where everyone's own photo
-    /// now lives. Safe to call repeatedly.
+    /// Invited partner accounts used to keep their own photo in the partner-photo file.
+    /// Moves it to the user-avatar file, where everyone's own photo now lives.
+    ///
+    /// The file itself says whether there is anything to move: nothing writes it any more
+    /// and it is gone after the move, so this is safe to call repeatedly. An earlier
+    /// version used a "migrated" flag, set at launch even when there was nothing to move
+    /// yet; photos saved after that were left behind. They are picked up here too
+    /// (PR #1 review r4851359098).
     func migrateOwnAvatarIfNeeded() {
-        guard !userDefaults.bool(forKey: ownAvatarMigratedKey) else { return }
-        defer { userDefaults.set(true, forKey: ownAvatarMigratedKey) }
         guard isPartnerAccount(), fileManager.fileExists(atPath: partnerAvatarURL.path) else { return }
-        // The profile photo set after joining is the newer one, so it wins.
-        try? fileManager.removeItem(at: userAvatarURL)
-        try? fileManager.moveItem(at: partnerAvatarURL, to: userAvatarURL)
+        guard fileManager.fileExists(atPath: userAvatarURL.path) else {
+            if isOwnAvatarRemovalPending || CoupleProfileSyncResource.hasUploadedOwnAvatar() {
+                // There was a later photo in the user-avatar file and the user removed it:
+                // the older one must not reappear, here or on the partner's phone.
+                try? fileManager.removeItem(at: partnerAvatarURL)
+            } else {
+                try? fileManager.moveItem(at: partnerAvatarURL, to: userAvatarURL)
+            }
+            return
+        }
+        // Both exist: the one saved last is the user's current photo.
+        if modificationDate(of: partnerAvatarURL) > modificationDate(of: userAvatarURL) {
+            _ = try? fileManager.replaceItemAt(userAvatarURL, withItemAt: partnerAvatarURL)
+        } else {
+            try? fileManager.removeItem(at: partnerAvatarURL)
+        }
+    }
+
+    private func modificationDate(of url: URL) -> Date {
+        (try? fileManager.attributesOfItem(atPath: url.path)[.modificationDate] as? Date) ?? .distantPast
     }
 
     /// The other partner's avatar as synced from the server. Kept in its own file so it
@@ -742,6 +766,12 @@ final class DataPersistenceManager {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         userDefaults.set(trimmed, forKey: syncedPartnerNicknameKey)
+    }
+
+    /// The partner has no nickname on the server any more: `partnerDisplayName()` falls
+    /// back to the name from the invite.
+    func clearSyncedPartnerNickname() {
+        userDefaults.removeObject(forKey: syncedPartnerNicknameKey)
     }
 
     /// The server couple this account has synced with. Set by couple sync; cleared with
