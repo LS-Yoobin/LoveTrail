@@ -102,21 +102,26 @@ final class HomeViewModel: ObservableObject {
 
     @Published var pinnedFirstMet: UIImage? {
         didSet {
+            guard canPersist else { return }
             DataPersistenceManager.shared.savePinnedFirstMet(pinnedFirstMet)
         }
     }
     @Published var pinnedOfficial: UIImage {
         didSet {
+            guard canPersist else { return }
             DataPersistenceManager.shared.savePinnedOfficial(pinnedOfficial)
         }
     }
     @Published var moments: [Moment] {
         didSet {
-            DataPersistenceManager.shared.saveMoments(moments)
+            if canPersist {
+                DataPersistenceManager.shared.saveMoments(moments)
+            }
             refreshDaySections()
             refreshOnThisDay()
             refreshMapDaySections()
-            handleMomentCountChange()
+            // Loading another account's moments is not "new memories added".
+            if !isReloadingForAccount { handleMomentCountChange() }
         }
     }
 
@@ -134,12 +139,34 @@ final class HomeViewModel: ObservableObject {
 
     @Published var promptMemories: [PromptMemory] = [] {
         didSet {
-            DataPersistenceManager.shared.savePromptMemories(promptMemories)
+            if canPersist {
+                DataPersistenceManager.shared.savePromptMemories(promptMemories)
+            }
             refreshMapDaySections()
         }
     }
     
     let polaroidStore: LocalPolaroidStore
+
+    // MARK: Account scope (BAB-128)
+
+    /// Storage scope (signed-in account) the in-memory copies above were loaded from.
+    /// This view model outlives a log out / log in (ContentView owns it), so without
+    /// this one account's moments could be saved into the next account's files and
+    /// then synced to that account's couple.
+    private var loadedScopeId = DataPersistenceManager.shared.activeScopeId
+    /// Bumped on every account change; async work that awaited across one drops its result.
+    private(set) var accountEpoch = 0
+    private var isReloadingForAccount = false
+    /// Adopting what another screen just wrote: the file already has it, don't re-save.
+    private var isReloadingFromDisk = false
+
+    /// Saves only go to the account the data was loaded from, and never while the
+    /// in-memory copies are being replaced with the new account's.
+    private var canPersist: Bool {
+        !isReloadingForAccount && !isReloadingFromDisk
+            && DataPersistenceManager.shared.activeScopeId == loadedScopeId
+    }
     private var releaseTimer: Timer?
     private var periodicCheckTimer: Timer?
     private var isInitializing = true
@@ -436,6 +463,48 @@ final class HomeViewModel: ObservableObject {
 
         setupPolaroidStoreObserver()
         setupCoupleSyncObserver()
+        setupAccountObserver()
+        setupMomentsFileObserver()
+    }
+
+    /// Log out / log in: replace every in-memory copy with the new account's data
+    /// (or nothing) before anything can save the previous account's copy.
+    private func setupAccountObserver() {
+        NotificationCenter.default.publisher(for: .covelaAccountDidChange)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.reloadForCurrentAccount()
+                }
+            }
+            .store(in: &cancellables)
+    }
+
+    /// Another screen rewrote `moments.json` (`DataPersistenceManager.updateMoments`).
+    /// Synchronous (queue: nil) so the stale copy is replaced before any save.
+    private func setupMomentsFileObserver() {
+        NotificationCenter.default.publisher(for: .momentsFileDidChange)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.isReloadingFromDisk = true
+                    self.moments = DataPersistenceManager.shared.loadMoments()
+                    self.isReloadingFromDisk = false
+                }
+            }
+            .store(in: &cancellables)
+    }
+
+    func reloadForCurrentAccount() {
+        let dpm = DataPersistenceManager.shared
+        accountEpoch &+= 1
+        isReloadingForAccount = true
+        pinnedFirstMet = dpm.loadPinnedFirstMet()
+        pinnedOfficial = dpm.loadPinnedOfficial() ?? UIImage(systemName: "heart.fill") ?? UIImage()
+        moments = dpm.loadMoments()
+        promptMemories = dpm.loadPromptMemories()
+        lastKnownMomentCount = moments.count
+        loadedScopeId = dpm.activeScopeId
+        isReloadingForAccount = false
     }
 
     /// Reloads moments the instant couple sync writes the partner's changes to disk.
@@ -705,7 +774,10 @@ final class HomeViewModel: ObservableObject {
                 }
             }
 
+            let epoch = accountEpoch
             let created = await MomentFactory().createMoments(from: assets)
+            // Account changed while loading photos: `index` and `photos` are the old account's.
+            guard epoch == accountEpoch else { return }
             for moment in created {
                 photos.append(
                     PromptPhoto(
@@ -720,6 +792,7 @@ final class HomeViewModel: ObservableObject {
         }
 
         photos.sort { $0.dateTaken < $1.dateTaken }
+        guard promptMemories.indices.contains(index), promptMemories[index].id == memoryId else { return }
         promptMemories[index].photos = photos
     }
     
@@ -767,7 +840,15 @@ final class HomeViewModel: ObservableObject {
         moments.removeAll { momentIdsToRemove.contains($0.id) }
     }
     
-    func addPhotosToMemory(section: DaySection, images: [UIImage]) {
+    /// `section` as it is now. Editors hold the section they opened with; text saved
+    /// since then (caption, place) must be what new photo rows copy, not the old text.
+    private func current(_ section: DaySection) -> DaySection {
+        let latest = section.moments.map { old in moments.first { $0.id == old.id } ?? old }
+        return DaySection(date: section.date, placeName: latest.first?.placeName ?? section.placeName, moments: latest)
+    }
+
+    func addPhotosToMemory(section staleSection: DaySection, images: [UIImage]) {
+        let section = current(staleSection)
         guard let firstMoment = section.moments.first else { return }
 
         if Self.isFoundingMoment(firstMoment),
@@ -808,10 +889,11 @@ final class HomeViewModel: ObservableObject {
     }
 
     func syncMemoryPhotos(
-        section: DaySection,
+        section staleSection: DaySection,
         selectedAssetIds: Set<String>,
         selectedOrphanMomentIds: Set<UUID>
     ) async {
+        let section = current(staleSection)
         guard let firstMoment = section.moments.first else { return }
 
         if Self.isFoundingMoment(firstMoment), let promptText = firstMoment.promptText {
@@ -837,9 +919,16 @@ final class HomeViewModel: ObservableObject {
         if !idsToRemove.isEmpty {
             moments.removeAll { idsToRemove.contains($0.id) }
         }
+        let memoryCaption = firstMoment.caption
+        // Typed in this edit (the editor saved it before the photo changes) vs. as opened.
+        let captionEdited = memoryCaption != staleSection.moments.first?.caption
+        let keptIds = Set(section.moments.map(\.id)).subtracting(idsToRemove)
 
         let assetIdsToAdd = selectedAssetIds.subtracting(existingAssetIds)
-        guard !assetIdsToAdd.isEmpty else { return }
+        guard !assetIdsToAdd.isEmpty else {
+            carryCaption(memoryCaption, toEarliestOf: keptIds, replacing: captionEdited)
+            return
+        }
 
         var assets: [PHAsset] = []
         for id in assetIdsToAdd {
@@ -849,7 +938,9 @@ final class HomeViewModel: ObservableObject {
             }
         }
 
+        let epoch = accountEpoch
         let created = await MomentFactory().createMoments(from: assets)
+        guard epoch == accountEpoch else { return }
         let enriched = created.map { moment -> Moment in
             var copy = moment
             copy.placeName = firstMoment.placeName
@@ -862,6 +953,24 @@ final class HomeViewModel: ObservableObject {
             return copy
         }
         addMoments(enriched)
+        carryCaption(memoryCaption, toEarliestOf: keptIds.union(enriched.map(\.id)), replacing: captionEdited)
+    }
+
+    /// A memory card shows its earliest photo's caption. When editing its photos made a
+    /// different photo the earliest (the captioned one was replaced), the caption moves
+    /// there too, so it doesn't vanish from the card (QA 2026-11-27, D-10).
+    /// - `replacing`: the user typed this caption in the same edit, so it is the memory's
+    ///   caption now. Otherwise only an empty caption is filled; a caption a photo already
+    ///   has is never overwritten.
+    private func carryCaption(_ caption: String?, toEarliestOf ids: Set<UUID>, replacing: Bool) {
+        guard let caption, !caption.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let earliest = moments.filter({ ids.contains($0.id) }).min(by: { $0.dateTaken < $1.dateTaken }),
+              earliest.caption != caption,
+              replacing || earliest.caption?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
+              let index = moments.firstIndex(where: { $0.id == earliest.id }) else { return }
+        var updated = moments
+        updated[index].caption = caption
+        moments = updated
     }
 
     private func syncFoundingMemoryPhotos(
@@ -878,8 +987,9 @@ final class HomeViewModel: ObservableObject {
         if let newAssetId = newAssetIds.first {
             let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [newAssetId], options: nil)
             guard let asset = fetched.firstObject else { return }
+            let epoch = accountEpoch
             let created = await MomentFactory().createMoments(from: [asset])
-            guard let base = created.first else { return }
+            guard epoch == accountEpoch, let base = created.first else { return }
             upsertFoundingMoment(
                 promptText: promptText,
                 image: base.thumbnail,
@@ -1208,6 +1318,7 @@ final class HomeViewModel: ObservableObject {
         guard !targets.isEmpty else { return }
 
         isBackfillingCountries = true
+        let epoch = accountEpoch
         Task { @MainActor in
             defer { isBackfillingCountries = false }
 
@@ -1216,7 +1327,7 @@ final class HomeViewModel: ObservableObject {
             // the moments that weren't flushed yet — i.e. it's resumable).
             var pending: [UUID: String] = [:]
             @MainActor func flush() {
-                guard !pending.isEmpty else { return }
+                guard !pending.isEmpty, epoch == accountEpoch else { return }
                 var newMoments = moments
                 for index in newMoments.indices {
                     if let country = pending[newMoments[index].id] {
@@ -1228,6 +1339,7 @@ final class HomeViewModel: ObservableObject {
             }
 
             for moment in targets {
+                guard epoch == accountEpoch else { break }
                 guard let coordinate = moment.location?.coordinate else { continue }
                 if let country = await locationResolver.country(from: coordinate) {
                     pending[moment.id] = country

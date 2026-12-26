@@ -12,6 +12,15 @@ struct MomentThumbnailView: View {
 
     @State private var image: UIImage?
     @State private var loadedId: UUID?
+    /// Bumped when `ThumbnailStore` replaces this id's photo (e.g. the partner's photo
+    /// finished downloading); the current image stays on screen until the new one loads.
+    @State private var revision = 0
+    @State private var loadedRevision = -1
+
+    private struct LoadKey: Equatable {
+        let id: UUID
+        let revision: Int
+    }
 
     var body: some View {
         Group {
@@ -23,8 +32,12 @@ struct MomentThumbnailView: View {
                 Rectangle().fill(BabyTownTheme.accentSoft)
             }
         }
-        .task(id: id) {
-            if image != nil, loadedId == id { return }
+        .onReceive(NotificationCenter.default.publisher(for: .thumbnailStoreDidChange)) { note in
+            if (note.object as? UUID) == id { revision += 1 }
+        }
+        .task(id: LoadKey(id: id, revision: revision)) {
+            if image != nil, loadedId == id, loadedRevision == revision { return }
+            let targetRevision = revision
 
             let targetId = id
             let target = maxPixel
@@ -37,8 +50,11 @@ struct MomentThumbnailView: View {
             }
 
             guard !Task.isCancelled else { return }
+            // A failed reload keeps the photo already shown for this id.
+            if loaded == nil, loadedId == targetId { return }
             image = loaded
             loadedId = loaded != nil ? targetId : nil
+            loadedRevision = targetRevision
         }
     }
 }

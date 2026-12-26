@@ -186,16 +186,14 @@ struct MomentCanvasStickerPickerSheet: View {
     }
 
     private func mergeMomentsIntoBabyTown(_ newMoments: [Moment]) {
-        var combined = DataPersistenceManager.shared.loadMoments() + newMoments
-
-        var seen = Set<UUID>()
-        combined = combined.filter { moment in
-            if seen.contains(moment.id) { return false }
-            seen.insert(moment.id)
-            return true
+        DataPersistenceManager.shared.updateMoments { moments in
+            var seen = Set<UUID>()
+            moments = (moments + newMoments).filter { moment in
+                if seen.contains(moment.id) { return false }
+                seen.insert(moment.id)
+                return true
+            }
+            moments.sort { $0.dateTaken > $1.dateTaken }
         }
-
-        combined.sort { $0.dateTaken > $1.dateTaken }
-        DataPersistenceManager.shared.saveMoments(combined)
     }
 }

@@ -299,9 +299,12 @@ final class LettersSyncResource: CoupleSyncCollection, CoupleSyncMediaHandling, 
     func perform(token: String) async -> CoupleSyncTaskOutcome {
         var pending = dpm.currentScopeDefaults.stringArray(forKey: pendingReadsKey) ?? []
         guard !pending.isEmpty else { return .ok }
+        let scope = dpm.activeScopeId
         for recordId in pending {
             do {
                 let response = try await api.send(method: "POST", path: "\(path)/\(recordId)/read", body: [:], token: token)
+                // Account changed while waiting (BAB-128): don't touch the new account's queue.
+                guard dpm.activeScopeId == scope else { return .offline }
                 if response.status == 401 || response.status == 403 { return .notPaired }
                 // Done, or refused for good (deleted, not delivered): either way stop retrying.
                 pending.removeAll { $0 == recordId }

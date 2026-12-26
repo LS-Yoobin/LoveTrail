@@ -10,6 +10,8 @@ struct DatePlannerHubView: View {
     @State private var selectedPlanID: UUID?
     @State private var showNewPlan = false
     @State private var vaultedPlan: DatePlan?
+    @State private var legacyPlanCount = 0
+    @State private var showLegacyPlansPrompt = false
 
     private enum HubTab { case plans, log }
 
@@ -95,7 +97,29 @@ struct DatePlannerHubView: View {
                 onUnlockForever()
             })
         }
-        .onAppear { loadPlans() }
+        .onAppear {
+            loadPlans()
+            offerLegacyPlansIfNeeded()
+        }
+        .alert("Bring over your earlier plans?", isPresented: $showLegacyPlansPrompt) {
+            Button("Add to my plans") {
+                DatePlanStore.shared.importLegacyPlans()
+                loadPlans()
+            }
+            Button("They aren't mine", role: .cancel) {
+                DatePlanStore.shared.declineLegacyPlans()
+            }
+        } message: {
+            Text(legacyPlanCount == 1
+                 ? "This iPhone has 1 date plan saved before you signed in. Add it to this account?"
+                 : "This iPhone has \(legacyPlanCount) date plans saved before you signed in. Add them to this account?")
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .coupleSyncDidApplyRemoteChanges)) { notification in
+            // Only date plan changes: other resources' syncs must not reload plans, or
+            // in-memory edits not yet saved to disk would be replaced.
+            guard DatePlansSyncResource.didChangeDatePlans(notification) else { return }
+            reloadPlansAfterSync()
+        }
     }
 
     // MARK: - Tab bar
@@ -283,6 +307,23 @@ struct DatePlannerHubView: View {
     }
 
     // MARK: - Helpers
+
+    /// Picks up plans pulled by couple sync. Keeps the current selection and tab;
+    /// only re-selects when the selected plan no longer exists.
+    private func reloadPlansAfterSync() {
+        plans = DatePlanStore.shared.allPlans()
+        if let selectedPlanID, plans.contains(where: { $0.id == selectedPlanID }) { return }
+        selectedPlanID = plans.sorted { $0.createdAt > $1.createdAt }.first?.id
+    }
+
+    /// Plans saved on this phone before accounts existed are offered once per account
+    /// (PR #1 review r4712198743); nothing moves without a yes.
+    private func offerLegacyPlansIfNeeded() {
+        let count = DatePlanStore.shared.legacyPlansToOffer().count
+        guard count > 0 else { return }
+        legacyPlanCount = count
+        showLegacyPlansPrompt = true
+    }
 
     private func loadPlans() {
         plans = DatePlanStore.shared.allPlans()

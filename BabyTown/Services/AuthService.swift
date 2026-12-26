@@ -105,7 +105,10 @@ final class AuthService: ObservableObject {
                 return false
             }
 
-            print("[AuthService] Apple credential user=\(credential.user) hasIdentityToken=\(credential.identityToken != nil) hasAuthCode=\(credential.authorizationCode != nil) realUserStatus=\(credential.realUserStatus.rawValue)")
+            #if DEBUG
+            // BAB-82: no Apple user id or token text in logs.
+            print("[AuthService] Apple credential hasIdentityToken=\(credential.identityToken != nil) hasAuthCode=\(credential.authorizationCode != nil) realUserStatus=\(credential.realUserStatus.rawValue)")
+            #endif
 
             guard let tokenData = credential.identityToken,
                   let identityToken = String(data: tokenData, encoding: .utf8),
@@ -115,7 +118,9 @@ final class AuthService: ObservableObject {
                 return false
             }
 
-            print("[AuthService] identityToken decoded, length=\(identityToken.count), prefix=\(identityToken.prefix(12))...")
+            #if DEBUG
+            print("[AuthService] identityToken decoded, length=\(identityToken.count)")
+            #endif
 
             let authorizationCode = credential.authorizationCode
                 .flatMap { String(data: $0, encoding: .utf8) }

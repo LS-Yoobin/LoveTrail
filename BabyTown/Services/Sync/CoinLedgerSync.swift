@@ -123,7 +123,10 @@ final class CoinLedgerSync: CoupleSyncTask {
         // 3. Take the server balance.
         let response: CovelaAPIClient.RawResponse
         do {
+            let scope = dpm.activeScopeId
             response = try await api.send(method: "GET", path: "couple/coins", query: [URLQueryItem(name: "limit", value: "1")], token: token)
+            // Account changed while waiting (BAB-128): not this account's balance.
+            guard dpm.activeScopeId == scope else { return .offline }
         } catch {
             return .offline
         }
@@ -142,8 +145,12 @@ final class CoinLedgerSync: CoupleSyncTask {
     private enum PostResult { case success, refused, offline, notPaired }
 
     private func post(_ path: String, body: [String: Any], token: String) async -> PostResult {
+        let scope = dpm.activeScopeId
         do {
             let response = try await api.send(method: "POST", path: path, body: body, token: token)
+            // Account changed while waiting (BAB-128): leave the queue of the account
+            // now signed in untouched; the sent transaction is idempotent if resent.
+            guard dpm.activeScopeId == scope else { return .offline }
             switch response.status {
             case 200..<300: return .success
             case 401, 403: return .notPaired

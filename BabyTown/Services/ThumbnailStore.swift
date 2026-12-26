@@ -18,6 +18,28 @@ final class ThumbnailStore: @unchecked Sendable {
     private let fileManager = FileManager.default
     private let ioQueue = DispatchQueue(label: "com.babytown.thumbnailstore", attributes: .concurrent)
 
+    /// Bumped whenever an id's photo is replaced, so downsampled copies cached under the
+    /// old version are never served again (they are keyed by id, size and version).
+    private var versions: [UUID: Int] = [:]
+    private let versionLock = NSLock()
+
+    private func version(of id: UUID) -> Int {
+        versionLock.lock(); defer { versionLock.unlock() }
+        return versions[id] ?? 0
+    }
+
+    /// The photo for `id` changed on disk: drop stale downsampled copies and tell views
+    /// showing it (`MomentThumbnailView`) to load it again. Without this a photo that
+    /// arrived from the partner after its card appeared only showed after a relaunch
+    /// (QA 2026-11-27, C-3).
+    private func photoDidChange(for id: UUID) {
+        versionLock.lock()
+        versions[id, default: 0] += 1
+        versionLock.unlock()
+        let post = { NotificationCenter.default.post(name: .thumbnailStoreDidChange, object: id) }
+        if Thread.isMainThread { post() } else { DispatchQueue.main.async(execute: post) }
+    }
+
     /// Per-account (`CovelaUserData/<scope>/thumbnails`), so a second account on the
     /// same phone never sees the first account's moment thumbnails.
     private var directory: URL {
@@ -106,7 +128,10 @@ final class ThumbnailStore: @unchecked Sendable {
         }
         if let image = UIImage(data: data) {
             cache(image, for: id)
+        } else {
+            cache.removeObject(forKey: id.uuidString as NSString)
         }
+        photoDidChange(for: id)
     }
 
     /// Deletes every thumbnail of the active account (end of a relationship).
@@ -145,7 +170,7 @@ final class ThumbnailStore: @unchecked Sendable {
     /// Cached per size bucket so repeat appearances are instant. Falls back to the cached
     /// full image when there's no file yet (e.g. a brand-new, not-yet-persisted moment).
     func downsampledImage(for id: UUID, maxPixel: CGFloat) -> UIImage? {
-        let key = "\(id.uuidString)#\(Int(maxPixel))" as NSString
+        let key = "\(id.uuidString)#\(Int(maxPixel))#v\(version(of: id))" as NSString
         if let cached = cache.object(forKey: key) { return cached }
 
         let options: [CFString: Any] = [
@@ -162,4 +187,9 @@ final class ThumbnailStore: @unchecked Sendable {
         cache.setObject(image, forKey: key, cost: cost(of: image))
         return image
     }
+}
+
+extension Notification.Name {
+    /// A moment photo was replaced on disk (`object`: the moment's `UUID`).
+    static let thumbnailStoreDidChange = Notification.Name("thumbnailStoreDidChange")
 }

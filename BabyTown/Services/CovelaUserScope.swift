@@ -79,6 +79,12 @@ extension Notification.Name {
     /// account switch). Stores that cache per-account data in memory should reload.
     static let covelaAccountDidChange = Notification.Name("covelaAccountDidChange")
 
+    /// Posted synchronously after code other than HomeViewModel rewrote `moments.json`
+    /// (`DataPersistenceManager.updateMoments`). HomeViewModel reloads at once so its
+    /// in-memory copy can never be saved back over the newer file; a stale save would
+    /// drop those moments and couple sync would then delete them for the partner too.
+    static let momentsFileDidChange = Notification.Name("momentsFileDidChange")
+
     /// Posted on the main actor after `DataPersistenceManager.clearCoupleData()` removed
     /// everything the couple built (end of the archive window, or step out). Anything
     /// holding couple data in memory must reload.
