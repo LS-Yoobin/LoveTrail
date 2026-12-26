@@ -451,6 +451,18 @@ final class HomeViewModel: ObservableObject {
                 }
             }
             .store(in: &cancellables)
+
+        // Day cards are cached. Regroup them when the phone changes time zone (travel), or
+        // they keep the old day boundaries next to special dates that already follow it.
+        NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.refreshDaySections()
+                    self?.refreshMapDaySections()
+                }
+            }
+            .store(in: &cancellables)
     }
 
     deinit {

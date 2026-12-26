@@ -20,10 +20,14 @@ struct DaySection: Identifiable {
         self.moments = moments
     }
 
+    /// Dates are shown, and moments grouped into days, in the phone's own time zone.
+    /// Stored timestamps are absolute instants and never change; only how they are shown
+    /// does. (They used to be shown in Los Angeles time everywhere: 16:32 in Seoul read
+    /// "Thursday, Nov 26 • 11:32 PM", QA 2026-11-27.)
     var displayTitle: String {
         let formatter = DateFormatter()
         formatter.dateFormat = "EEEE, MMM d • h:mm a"
-        formatter.timeZone = TimeZone(identifier: "America/Los_Angeles")
+        formatter.timeZone = .autoupdatingCurrent
         let referenceDate = moments.first?.dateTaken ?? date
         return formatter.string(from: referenceDate)
     }
@@ -51,7 +55,7 @@ struct DaySection: Identifiable {
         guard let firstMoment = moments.first else { return "" }
         let formatter = DateFormatter()
         formatter.dateFormat = "MMM d, yyyy • h:mm a"
-        formatter.timeZone = TimeZone(identifier: "America/Los_Angeles")
+        formatter.timeZone = .autoupdatingCurrent
         return formatter.string(from: firstMoment.dateTaken)
     }
 
@@ -61,12 +65,8 @@ struct DaySection: Identifiable {
     }
 
     static func grouped(from moments: [Moment]) -> [DaySection] {
-        guard let laTimeZone = TimeZone(identifier: "America/Los_Angeles") else {
-            return []
-        }
-
         var calendar = Calendar.current
-        calendar.timeZone = laTimeZone
+        calendar.timeZone = .autoupdatingCurrent
 
         let grouped = Dictionary(grouping: moments) { moment in
             DayPlaceKey(

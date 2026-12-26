@@ -22,7 +22,7 @@ struct PromptMemoryCard: View {
     private var dateFormatter: DateFormatter {
         let formatter = DateFormatter()
         formatter.dateFormat = "EEEE, MMM d • h:mm a"
-        formatter.timeZone = TimeZone(identifier: "America/Los_Angeles")
+        formatter.timeZone = .autoupdatingCurrent  // shown in the phone's time zone (QA 2026-11-27)
         return formatter
     }
 

@@ -530,7 +530,8 @@ final class DataPersistenceManager {
         }
         let birthday = SpecialDate.localUserBirthday(
             title: SpecialDate.birthdayTitle(for: trimmed),
-            date: date
+            date: date,
+            replacing: profile.specialDates.first { $0.id == SpecialDate.localUserBirthdayID }
         )
         profile.specialDates.removeAll { $0.id == SpecialDate.localUserBirthdayID }
         profile.specialDates.append(birthday)
