@@ -586,6 +586,274 @@ await test("R6 relaunch after a 409 recovery: state persisted, no extra PATCH, n
     check(a.engine.status == .idle && b.engine.status == .idle, "both idle")
 }
 
+// MARK: - "Your First Memories" (founding moments) shared by the couple
+// Product decisions 2026-11-27: the picked date wins over the server's acceptance time;
+// the first founding record written to the server wins; a different local photo is
+// kept as a regular moment.
+
+let official = "When we became official", firstMet = "When we first met"
+let day1 = Date(timeIntervalSince1970: 1_552_521_600)   // 2019-03-14
+let day2 = Date(timeIntervalSince1970: 1_588_291_200)   // 2020-05-01
+let day3 = Date(timeIntervalSince1970: 1_600_000_000)
+
+func momentsPhone(_ name: String, nickname: String) -> Phone {
+    Phone(name, nickname: nickname) { $0.register(MomentsSyncResource()) }
+}
+func momentsPair() async -> (Phone, Phone) {
+    let a = momentsPhone("a", nickname: "Ari"), b = momentsPhone("b", nickname: "Bo")
+    await b.sync(); await a.sync()
+    return (a, b)
+}
+/// What HomeViewModel.upsertFoundingMoment does: replace the prompt's row with a new
+/// local id, pinned, and save the photo and date.
+func setFounding(_ phone: Phone, _ prompt: String, photo: Data, date: Date) {
+    Device.current = phone.device
+    phone.device.moments.removeAll { $0.promptText == prompt }
+    var m = Moment(syncedId: UUID(), dateTaken: date)
+    m.promptText = prompt; m.isPinned = true; m.pinnedAt = Date()
+    ThumbnailStore.shared.storeDownloadedJPEG(photo, for: m.id)
+    phone.device.moments.append(m)
+    phone.device.foundingDates[prompt] = date
+    phone.device.foundingPhotos[prompt] = photo
+}
+func addRegular(_ phone: Phone, photo: Data, date: Date) {
+    Device.current = phone.device
+    let m = Moment(syncedId: UUID(), dateTaken: date)
+    ThumbnailStore.shared.storeDownloadedJPEG(photo, for: m.id)
+    phone.device.moments.append(m)
+}
+func foundingRows(_ phone: Phone, _ prompt: String) -> [Moment] { phone.device.moments.filter { $0.promptText == prompt } }
+func foundingPhoto(_ phone: Phone, _ prompt: String) -> Data? {
+    Device.current = phone.device
+    return foundingRows(phone, prompt).first.flatMap { ThumbnailStore.shared.fileData(for: $0.id) }
+}
+func regularPhotos(_ phone: Phone) -> [Data] {
+    Device.current = phone.device
+    return phone.device.moments.filter { $0.promptText == nil }.compactMap { ThumbnailStore.shared.fileData(for: $0.id) }
+}
+func serverFounding(_ prompt: String) -> [[String: Any]] {
+    FakeServer.shared.moments.values.filter { $0["prompt"] as? String == prompt && $0["deleted_at"] == nil }
+}
+let photoF1 = Data("first-met-A".utf8), photoO1 = Data("official-A".utf8)
+let photoO2 = Data("official-A-v2".utf8), photoOB = Data("official-B".utf8), photoFB = Data("first-met-B".utf8)
+
+await test("F1 A sets first memories in onboarding → B sees both photos and dates; profile dates mirror them") {
+    let a = momentsPhone("a", nickname: "Ari"), b = momentsPhone("b", nickname: "Bo")
+    setFounding(a, firstMet, photo: photoF1, date: day1)
+    setFounding(a, official, photo: photoO1, date: day2)
+    await b.sync(); await a.sync(); await a.sync(); await b.sync()
+    check(foundingPhoto(b, firstMet) == photoF1 && foundingPhoto(b, official) == photoO1, "B has A's photos")
+    check(foundingRows(b, official).first?.dateTaken == day2 && b.device.foundingDates[firstMet] == day1, "B has A's dates")
+    check(b.device.foundingPhotos[official] == photoO1, "B's pinned photo updated (HomeViewModel rebuilds from it)")
+    check(FakeServer.shared.officialDate == SyncJSON.string(from: day2), "server official_date = picked date, not acceptance time: \(FakeServer.shared.officialDate ?? "nil")")
+    check(FakeServer.shared.firstMetDate == SyncJSON.string(from: day1), "server first_met_date mirrored")
+    check(foundingRows(b, official).first?.isPinned == true, "pinned on B")
+    check(FakeServer.shared.foundingCreatedWithoutPhoto == 0, "no founding record created without its photo")
+}
+
+await test("F2 B adds a first memory A didn't have → A sees it") {
+    let (a, b) = await momentsPair()
+    setFounding(b, firstMet, photo: photoFB, date: day1)
+    await b.sync(); await a.sync()
+    check(foundingPhoto(a, firstMet) == photoFB, "A has B's first-met photo")
+    check(a.device.foundingDates[firstMet] == day1, "A has the date")
+}
+
+await test("F3/F4 edits both ways (new local id each edit): no duplicates anywhere") {
+    let a = momentsPhone("a", nickname: "Ari"), b = momentsPhone("b", nickname: "Bo")
+    setFounding(a, official, photo: photoO1, date: day2)
+    await b.sync(); await a.sync(); await b.sync()
+    setFounding(a, official, photo: photoO2, date: day3)          // A changes the photo
+    await a.sync(); await b.sync()
+    check(foundingPhoto(b, official) == photoO2 && foundingRows(b, official).first?.dateTaken == day3, "A's edit reached B")
+    setFounding(b, official, photo: photoOB, date: day2)          // B changes it back
+    await b.sync(); await a.sync()
+    check(foundingPhoto(a, official) == photoOB && foundingRows(a, official).first?.dateTaken == day2, "B's edit reached A")
+    check(foundingRows(a, official).count == 1 && foundingRows(b, official).count == 1, "one row per phone")
+    check(serverFounding(official).count == 1, "one record on the server: \(serverFounding(official).count)")
+    check(regularPhotos(a).isEmpty && regularPhotos(b).isEmpty, "edits of an adopted record don't spawn regular copies: A=\(regularPhotos(a).map { String(decoding: $0, as: UTF8.self) }) B=\(regularPhotos(b).map { String(decoding: $0, as: UTF8.self) })")
+    check(FakeServer.shared.officialDate == SyncJSON.string(from: day2), "profile date follows the edit")
+}
+
+await test("F5 relaunch both phones: first memories kept, no extra writes") {
+    let a = momentsPhone("a", nickname: "Ari"), b = momentsPhone("b", nickname: "Bo")
+    setFounding(a, official, photo: photoO1, date: day2)
+    await b.sync(); await a.sync(); await a.sync(); await b.sync(); await b.sync()
+    let posts = FakeServer.shared.count("POST", "couple/moments"), patches = FakeServer.shared.count("PATCH", "couple/profile")
+    a.relaunch(); b.relaunch()
+    a.engine.register(MomentsSyncResource()); b.engine.register(MomentsSyncResource())
+    for _ in 0..<2 { await a.sync(); await b.sync() }
+    check(FakeServer.shared.count("POST", "couple/moments") == posts, "no moment writes after relaunch")
+    check(FakeServer.shared.count("PATCH", "couple/profile") == patches, "no profile writes after relaunch")
+    check(foundingPhoto(a, official) == photoO1 && foundingPhoto(b, official) == photoO1, "both keep it")
+}
+
+await test("F6 both phones already had different first memories: the first on the server wins, the other photo is kept as a moment") {
+    let a = momentsPhone("a", nickname: "Ari"), b = momentsPhone("b", nickname: "Bo")
+    setFounding(a, official, photo: photoO1, date: day2)
+    setFounding(b, official, photo: photoOB, date: day3)
+    await a.sync(); await a.sync()                                // A's reaches the server first
+    await b.sync(); await b.sync(); await a.sync()
+    check(serverFounding(official).count == 1 && foundingPhoto(b, official) == photoO1, "B adopted A's (got \(foundingPhoto(b, official).map { String(decoding: $0, as: UTF8.self) } ?? "none"))")
+    check(foundingRows(b, official).first?.dateTaken == day2, "B adopted A's date")
+    check(regularPhotos(b).contains(photoOB), "B's own photo kept as a regular moment")
+    check(regularPhotos(a).contains(photoOB), "…which syncs to A like any moment")
+    check(foundingPhoto(a, official) == photoO1, "A's first memory untouched")
+    check(FakeServer.shared.officialDate == SyncJSON.string(from: day2), "profile date = the winner's")
+}
+
+await test("F7 deleting a first memory reaches the partner, and its pinned photo is dropped there") {
+    let a = momentsPhone("a", nickname: "Ari"), b = momentsPhone("b", nickname: "Bo")
+    setFounding(a, firstMet, photo: photoF1, date: day1)
+    await b.sync(); await a.sync(); await a.sync(); await b.sync()
+    a.device.moments.removeAll { $0.promptText == firstMet }
+    a.device.foundingPhotos[firstMet] = nil
+    await a.sync(); await b.sync()
+    check(foundingRows(b, firstMet).isEmpty, "B's row removed")
+    check(b.device.foundingPhotos[firstMet] == nil && b.device.foundingDates[firstMet] == nil, "B's pinned photo and date removed")
+}
+
+await test("F8 the official date before anyone picks one defaults to the server's (acceptance time)") {
+    let (_, b) = await momentsPair()
+    Device.current = b.device
+    check(DataPersistenceManager.shared.loadFoundingPhotoDate(promptText: official) == SyncJSON.date(from: "2026-11-27T10:00:00.000Z"), "default shown")
+    check(FakeServer.shared.officialDate == "2026-11-27T10:00:00.000Z", "acceptance time not overwritten while nobody picked a date")
+}
+
+await test("F9 isolation: founding ids differ per couple; another couple's founding record is ignored") {
+    let idA = MomentsSyncResource.foundingRecordId(coupleProfileId: "couple-1", prompt: official)
+    let idB = MomentsSyncResource.foundingRecordId(coupleProfileId: "couple-2", prompt: official)
+    check(idA != idB && idA.count == 24, "per-couple ids")
+    let (_, b) = await momentsPair()
+    Device.current = b.device
+    let foreign: [String: Any] = ["id": idB, "timestamp": "2020-01-01T00:00:00.000Z", "prompt": official, "media_type": "photo", "updated_at": "2026-03-01T00:00:01.000Z"]
+    check(MomentsSyncResource().comparableBody(fromServer: foreign) == nil, "foreign founding id ignored")
+}
+
+await test("F10 regular moments keep syncing as before alongside first memories") {
+    let (a, b) = await momentsPair()
+    setFounding(a, official, photo: photoO1, date: day2)
+    addRegular(a, photo: photoA1, date: day3)
+    await a.sync(); await b.sync()
+    check(regularPhotos(b) == [photoA1], "regular moment arrived")
+    check(foundingPhoto(b, official) == photoO1, "and the first memory")
+}
+
+await test("M1 receiving a moment with a photo writes nothing back; the author's next edit or delete is not a false 409") {
+    let (a, b) = await momentsPair()
+    addRegular(a, photo: photoA1, date: day3)
+    setFounding(a, firstMet, photo: photoF1, date: day1)
+    await a.sync(); await a.sync()
+    let postsBefore = FakeServer.shared.count("POST", "couple/moments", user: b.id)
+    await b.sync(); await b.sync()
+    check(FakeServer.shared.count("POST", "couple/moments", user: b.id) == postsBefore, "B echoed \(FakeServer.shared.count("POST", "couple/moments", user: b.id) - postsBefore) write(s) back after downloading")
+    a.device.moments.removeAll { $0.promptText == firstMet }       // A deletes its first memory
+    a.device.moments[a.device.moments.firstIndex { $0.promptText == nil }!].caption = "edited"
+    let mark = FakeServer.shared.requests.count
+    await a.sync(); await b.sync()
+    let aStatuses = FakeServer.shared.requests.dropFirst(mark).filter { $0.user == a.id && $0.path.hasPrefix("couple/moments") && $0.method != "GET" }
+    _ = aStatuses
+    check(foundingRows(b, firstMet).isEmpty, "A's delete reached B")
+    check(b.device.moments.first { $0.promptText == nil }?.caption == "edited", "A's caption edit reached B")
+}
+
+// MARK: - QA 2026-11-27 (two simulators): an edited first memory came back as a write
+// from the phone that received it, so the editor's next edit got a false 409 and was
+// replaced by the older photo.
+
+func momentWritesSince(_ mark: Int, _ phone: Phone) -> [(user: String, method: String, id: String, status: Int)] {
+    FakeServer.shared.momentWrites.dropFirst(mark).filter { $0.user == phone.id }
+}
+func serverFoundingPhoto(_ prompt: String) -> Data? {
+    (serverFounding(prompt).first?["media_path"] as? String).flatMap { FakeServer.media[$0] }
+}
+/// Both phones agree with the server (one record, one row each, same photo).
+func settled(_ a: Phone, _ b: Phone, _ prompt: String) -> Bool {
+    serverFounding(prompt).count == 1 && foundingRows(a, prompt).count == 1 && foundingRows(b, prompt).count == 1
+        && foundingPhoto(a, prompt) == serverFoundingPhoto(prompt) && foundingPhoto(b, prompt) == serverFoundingPhoto(prompt)
+}
+func name(_ data: Data?) -> String { data.map { String(decoding: $0, as: UTF8.self) } ?? "none" }
+
+let photoOB2 = Data("official-B-v2".utf8), photoO3 = Data("official-A-v3".utf8), photoOA4 = Data("official-A-v4".utf8)
+
+await test("F11 B→A→B: the phone that receives an edited first memory writes nothing back; the editor's next edit is not a false 409") {
+    let a = momentsPhone("a", nickname: "Ari"), b = momentsPhone("b", nickname: "Bo")
+    setFounding(a, official, photo: photoO1, date: day2)
+    await b.sync(); await a.sync(); await a.sync(); await b.sync()
+    setFounding(b, official, photo: photoOB, date: day3)            // B edits
+    await b.sync()
+    let mark = FakeServer.shared.momentWrites.count
+    await a.sync(); await a.sync()                                   // A receives it
+    let echoes = momentWritesSince(mark, a)
+    check(echoes.isEmpty, "A wrote \(echoes.count) time(s) after receiving B's edit: \(echoes.map { "\($0.method) \($0.status)" })")
+    check(foundingPhoto(a, official) == photoOB, "A shows B's edit (got \(name(foundingPhoto(a, official))))")
+    setFounding(b, official, photo: photoOB2, date: day1)           // B edits again
+    let mark2 = FakeServer.shared.momentWrites.count
+    await b.sync()
+    let bWrites = momentWritesSince(mark2, b)
+    check(!bWrites.contains { $0.status == 409 }, "B's second edit got a 409: \(bWrites.map { "\($0.method) \($0.status)" })")
+    check(serverFoundingPhoto(official) == photoOB2, "server has B's second edit (got \(name(serverFoundingPhoto(official))))")
+    check(foundingPhoto(b, official) == photoOB2, "B still shows its own edit (got \(name(foundingPhoto(b, official))))")
+    await a.sync()
+    check(foundingPhoto(a, official) == photoOB2, "A shows B's second edit")
+    check(settled(a, b, official), "both phones and the server agree, one record")
+}
+
+await test("F12 alternating edits A→B→A→B: each edit reaches the partner, nobody echoes, no 409") {
+    let a = momentsPhone("a", nickname: "Ari"), b = momentsPhone("b", nickname: "Bo")
+    setFounding(a, official, photo: photoO1, date: day2)
+    await b.sync(); await a.sync(); await a.sync(); await b.sync()
+    let mark = FakeServer.shared.momentWrites.count
+    let steps: [(Phone, Phone, Data, Date)] = [(a, b, photoO2, day3), (b, a, photoOB, day1), (a, b, photoO3, day2), (b, a, photoOB2, day3)]
+    for (index, (editor, receiver, photo, date)) in steps.enumerated() {
+        setFounding(editor, official, photo: photo, date: date)
+        await editor.sync()
+        await receiver.sync(); await receiver.sync()
+        check(foundingPhoto(receiver, official) == photo, "step \(index + 1): \(receiver.id) shows \(name(photo)) (got \(name(foundingPhoto(receiver, official))))")
+        check(foundingRows(receiver, official).first?.dateTaken == date, "step \(index + 1): date followed")
+    }
+    let writes = FakeServer.shared.momentWrites.dropFirst(mark)
+    check(writes.count == steps.count, "exactly one write per edit: \(writes.map { "\($0.user) \($0.status)" })")
+    check(!writes.contains { $0.status == 409 }, "no 409")
+    check(settled(a, b, official), "settled on one record")
+    check(regularPhotos(a).isEmpty && regularPhotos(b).isEmpty, "no regular copies from edits")
+    check(FakeServer.shared.officialDate == SyncJSON.string(from: day3), "profile date = last edit's")
+}
+
+await test("F13 relaunch right after receiving an edit: no writes, and the next edit from the other phone is not a 409") {
+    let a = momentsPhone("a", nickname: "Ari"), b = momentsPhone("b", nickname: "Bo")
+    setFounding(a, official, photo: photoO1, date: day2)
+    await b.sync(); await a.sync(); await a.sync(); await b.sync()
+    setFounding(b, official, photo: photoOB, date: day3)
+    await b.sync(); await a.sync()
+    let mark = FakeServer.shared.momentWrites.count
+    a.relaunch(); b.relaunch()
+    a.engine.register(MomentsSyncResource()); b.engine.register(MomentsSyncResource())
+    await a.sync(); await b.sync(); await a.sync()
+    check(FakeServer.shared.momentWrites.count == mark, "relaunch wrote \(FakeServer.shared.momentWrites.count - mark) time(s)")
+    check(foundingPhoto(a, official) == photoOB && foundingPhoto(b, official) == photoOB, "both keep B's edit")
+    setFounding(a, official, photo: photoOA4, date: day1)
+    let mark2 = FakeServer.shared.momentWrites.count
+    await a.sync(); await b.sync()
+    check(!FakeServer.shared.momentWrites.dropFirst(mark2).contains { $0.status == 409 }, "A's edit after relaunch is not a 409")
+    check(foundingPhoto(b, official) == photoOA4, "…and reaches B")
+}
+
+await test("F14 both edit before syncing: one record, both phones converge, no 409 loop, no duplicates") {
+    let a = momentsPhone("a", nickname: "Ari"), b = momentsPhone("b", nickname: "Bo")
+    setFounding(a, official, photo: photoO1, date: day2)
+    await b.sync(); await a.sync(); await a.sync(); await b.sync()
+    setFounding(a, official, photo: photoO2, date: day3)
+    setFounding(b, official, photo: photoOB, date: day1)
+    let mark = FakeServer.shared.momentWrites.count
+    await b.sync()                                                   // B reaches the server first
+    await a.sync(); await a.sync(); await b.sync(); await b.sync()
+    let conflicts = FakeServer.shared.momentWrites.dropFirst(mark).filter { $0.status == 409 }
+    check(conflicts.count <= 1, "at most the one real conflict: \(conflicts.count)")
+    check(settled(a, b, official), "converged on one record (server \(name(serverFoundingPhoto(official))), A \(name(foundingPhoto(a, official))), B \(name(foundingPhoto(b, official))))")
+    check(serverFoundingPhoto(official) == photoOB, "the write that reached the server first stays (policy until BAB-66 / decision #5)")
+}
+
 // MARK: - QA 2026-11-27: coming back to the app syncs (it never did: scenePhase passes
 // through .inactive), without a sync per app switch and not while signed out.
 

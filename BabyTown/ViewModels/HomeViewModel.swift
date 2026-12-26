@@ -516,7 +516,15 @@ final class HomeViewModel: ObservableObject {
                 guard let resources = notification.userInfo?["resources"] as? Set<String>,
                       resources.contains("moments") else { return }
                 MainActor.assumeIsolated {
-                    self?.moments = DataPersistenceManager.shared.loadMoments()
+                    guard let self else { return }
+                    let dpm = DataPersistenceManager.shared
+                    self.moments = dpm.loadMoments()
+                    // Founding photos can arrive from the partner too (product decision
+                    // 2026-11-27); take them from disk without re-saving.
+                    self.isReloadingFromDisk = true
+                    self.pinnedFirstMet = dpm.loadPinnedFirstMet()
+                    if let official = dpm.loadPinnedOfficial() { self.pinnedOfficial = official }
+                    self.isReloadingFromDisk = false
                 }
             }
             .store(in: &cancellables)
